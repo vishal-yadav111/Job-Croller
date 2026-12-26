@@ -121,6 +121,10 @@ async def draft_followup(deps: FollowupDeps, claim: FollowupClaim) -> int | None
     """Draft + QA one follow-up and queue it for approval. Returns the approval id."""
     s, store = deps.settings, deps.store
     async with session_scope() as session:
+        thread_row = await session.get(EmailThread, claim.thread_db_id)
+        if thread_row is None or thread_row.status != ThreadStatus.ACTIVE or thread_row.kill_switch_triggered_at is not None:
+            log.info("Follow-up %s for thread %s cancelled (thread no longer active)", claim.step, claim.gmail_thread_id)
+            return None
         sent = (
             await session.execute(
                 select(Outreach)

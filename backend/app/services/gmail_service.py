@@ -299,6 +299,49 @@ class GmailService:
         msg = await self._run(lambda u: u.messages().get(userId="me", id=message_id, format="full").execute())
         return self._parse_message(msg)
 
+    async def search_message_ids(self, query: str, max_results: int = 100) -> list[str]:
+        """Message ids matching a Gmail search query, newest first (read-only)."""
+
+        def fetch(users: Any) -> list[str]:
+            ids: list[str] = []
+            token = None
+            while len(ids) < max_results:
+                resp = users.messages().list(
+                    userId="me", q=query, maxResults=min(100, max_results - len(ids)), pageToken=token
+                ).execute()
+                ids += [m["id"] for m in resp.get("messages", [])]
+                token = resp.get("nextPageToken")
+                if not token:
+                    break
+            return ids
+
+        return await self._run(fetch)
+
+    async def get_message_bodies(self, message_id: str) -> dict[str, Any]:
+        """Subject, sender, date and both the HTML and plain-text bodies of one message (read-only)."""
+        msg = await self._run(lambda u: u.messages().get(userId="me", id=message_id, format="full").execute())
+        payload = msg.get("payload", {})
+        headers = _headers(payload)
+        html_body = text_body = ""
+        stack = [payload]
+        while stack:
+            part = stack.pop(0)
+            data = part.get("body", {}).get("data")
+            mime = part.get("mimeType", "")
+            if data and mime == "text/html" and not html_body:
+                html_body = _b64url_decode(data).decode("utf-8", errors="replace")
+            elif data and mime == "text/plain" and not text_body:
+                text_body = _b64url_decode(data).decode("utf-8", errors="replace")
+            stack.extend(part.get("parts", []))
+        return {
+            "id": msg["id"],
+            "from": parseaddr(headers.get("from", ""))[1].lower(),
+            "subject": headers.get("subject", ""),
+            "date": datetime.fromtimestamp(int(msg.get("internalDate", "0")) / 1000, tz=timezone.utc),
+            "html": html_body,
+            "text": text_body,
+        }
+
     @staticmethod
     def _parse_message(msg: dict[str, Any]) -> InboundEmail:
         payload = msg.get("payload", {})

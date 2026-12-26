@@ -24,10 +24,12 @@
     ]
   },
   "target_roles": [
-    "Full Stack Engineer",
-    "Backend Engineer (Node.js / Python)",
+    "Full Stack Engineer (MERN / Python)",
+    "Backend Engineer (Node.js / Express / Python FastAPI)",
+    "Frontend Engineer (React / Next.js)",
     "AI Engineer",
     "GenAI / LLM Application Engineer",
+    "Machine Learning Engineer",
     "Software Engineer II"
   ],
   "skills": {

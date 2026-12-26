@@ -158,12 +158,19 @@ async def deliver(
     s = settings or default_settings
     redis = guard.redis
     if await redis.exists(sent_marker_key(outreach_id)):
+        job_id: int | None = None
+        step: SequenceStep | None = None
         async with session_scope() as session:
             outreach = await session.get(Outreach, outreach_id, with_for_update=True)
-            if outreach is not None and outreach.status == OutreachStatus.SCHEDULED:
-                outreach.status = OutreachStatus.FAILED
-                outreach.error = "Gmail accepted this email but recording it failed; check Sent mail before retrying"
-        return DeliveryOutcome(outreach_id, "failed", reason="sent marker present (possible double send prevented)")
+            if outreach is not None:
+                job_id, step = outreach.job_id, outreach.sequence_step
+                if outreach.status == OutreachStatus.SCHEDULED:
+                    outreach.status = OutreachStatus.FAILED
+                    outreach.error = "Gmail accepted this email but recording it failed; check Sent mail before retrying"
+        return DeliveryOutcome(
+            outreach_id, "failed", job_id=job_id, step=step,
+            reason="sent marker present (possible double send prevented)",
+        )
 
     async with session_scope() as session:
         try:

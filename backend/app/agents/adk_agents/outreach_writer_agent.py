@@ -69,6 +69,15 @@ Style:
 
 _INITIAL = "This is the FIRST email in the sequence."
 
+_REFERRAL_INITIAL = """\
+This is a REFERRAL REQUEST email. You are asking the recipient (an engineer, hiring manager, or recruiter
+at the company) if they would be open to referring you for the exact role in `job.title` — NOT just sending
+a generic cold application.
+- Open with one crisp line about the role / technical problem that caught your eye.
+- Mention 1-2 matched projects from `projects` with verified results showing why you can contribute quickly.
+- Close with a polite, zero-pressure ask: whether they would be open to referring you for `job.title` or
+  pointing you to the right person on the team."""
+
 _FOLLOWUP_DAY4 = """\
 This is a short FOLLOW-UP to `previous_email`, sent 4 days later in the same thread. Do not repeat the
 first email. Add one new, relevant angle from the evidence (or a sharper one-line version of the fit), and
@@ -86,12 +95,16 @@ good; change what was criticised. Do not introduce any new claims."""
 
 def _instruction(ctx: ReadonlyContext) -> str:
     step = ctx.state.get("sequence_step", SequenceStep.INITIAL.value)
+    mode = ctx.state.get("outreach_mode", "direct")
     parts = [_BASE_RULES]
-    parts.append(
-        {SequenceStep.FOLLOWUP_DAY4.value: _FOLLOWUP_DAY4, SequenceStep.FINAL_DAY10.value: _FINAL_DAY10}.get(
-            step, _INITIAL
-        )
-    )
+    if step == SequenceStep.FOLLOWUP_DAY4.value:
+        parts.append(_FOLLOWUP_DAY4)
+    elif step == SequenceStep.FINAL_DAY10.value:
+        parts.append(_FINAL_DAY10)
+    elif mode == "referral":
+        parts.append(_REFERRAL_INITIAL)
+    else:
+        parts.append(_INITIAL)
     if ctx.state.get("is_retry"):
         parts.append(_RETRY)
     return "\n\n".join(parts)
@@ -135,6 +148,36 @@ def full_body(draft_body: str, profile: CandidateProfile) -> str:
     return f"{draft_body.rstrip()}\n\n{signature}" if signature else draft_body.rstrip()
 
 
+def build_short_referral_dm(
+    *,
+    job_title: str,
+    company: str,
+    apply_url: str | None,
+    profile: CandidateProfile,
+    project_names: list[str] | None = None,
+    contact_first_name: str | None = None,
+    matched_stack: list[str] | None = None,
+) -> str:
+    """Short, grounded referral DM (for LinkedIn/Slack/manual messaging when email isn't available)."""
+    greeting = f"Hi {contact_first_name}," if contact_first_name else "Hi,"
+    proj = ""
+    if project_names:
+        proj = f" I recently built {' and '.join(project_names[:2])}"
+        if matched_stack:
+            proj += f" ({', '.join(matched_stack[:3])})"
+        proj += "."
+    elif matched_stack:
+        proj = f" I work regularly with {', '.join(matched_stack[:3])}."
+    link = f" ({apply_url})" if apply_url else ""
+    name = profile.identity.first_name or profile.identity.full_name
+    signoff = f"\n\nThanks,\n{name}" if name else "\n\nThanks!"
+    return (
+        f"{greeting} I saw the {job_title} opening at {company}{link} and it lines up closely with my "
+        f"background ({profile.years_experience} yrs, {profile.headline}).{proj} "
+        f"If you're open to it, I'd really appreciate a referral or a pointer to the right person on the team.{signoff}"
+    )
+
+
 class OutreachWriter:
     def __init__(self, settings: Settings | None = None, agent: LlmAgent | None = None) -> None:
         self.settings = settings or default_settings
@@ -149,13 +192,16 @@ class OutreachWriter:
         profile: CandidateProfile,
         jd_problems: JDProblems | None = None,
         step: SequenceStep = SequenceStep.INITIAL,
+        outreach_mode: str | None = None,
         previous_email: dict[str, Any] | None = None,
         critique: str | None = None,
         previous_draft: EmailDraft | None = None,
     ) -> WriterRequest:
         lo, hi = word_bounds(step, self.settings)
+        mode = outreach_mode or job.outreach_mode
         return WriterRequest(
             sequence_step=step,
+            outreach_mode="referral" if mode == "referral" else "direct",
             job=job.model_copy(update={"jd_text": job.jd_text[:6000]}),
             jd_problems=jd_problems,
             contact={
@@ -182,6 +228,7 @@ class OutreachWriter:
             settings=self.settings,
             initial_state={
                 "sequence_step": request.sequence_step.value,
+                "outreach_mode": request.outreach_mode,
                 "is_retry": bool(request.critique),
             },
         )

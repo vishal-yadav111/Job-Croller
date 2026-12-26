@@ -85,6 +85,12 @@ class JobSource(StrEnum):
     WORKABLE = "workable"
     RSS = "rss"
     SERPAPI = "serpapi"
+    REMOTIVE = "remotive"
+    HACKER_NEWS = "hackernews"
+    ADZUNA = "adzuna"
+    JOOBLE = "jooble"
+    JSEARCH = "jsearch"
+    EMAIL_ALERT = "email_alert"  # parsed from job-alert emails in your own inbox (LinkedIn, Naukri, Wellfound ...)
     TAVILY = "tavily"
     MANUAL = "manual"
 
@@ -114,6 +120,27 @@ class FitTier(StrEnum):
     TIER_1_MUST_APPLY = "TIER_1_MUST_APPLY"
     TIER_2_BACKUP = "TIER_2_BACKUP"
     REJECT = "REJECT"
+
+
+class ApplicationStatus(StrEnum):
+    """A job application the HUMAN submits. JobPilot fills the form in their browser; it never clicks Submit."""
+
+    READY = "ready"  # fit decided, waiting for the user to open it
+    OPENED = "opened"  # the application page was opened from JobPilot
+    FILLED = "filled"  # the extension filled the form; the user is reviewing it
+    SUBMITTED = "submitted"  # the user clicked Submit themselves (or marked it applied)
+    SKIPPED = "skipped"  # the user decided not to apply
+
+
+class LinkedInTaskStatus(StrEnum):
+    """A LinkedIn message YOU send by hand. JobPilot drafts and reminds; it never touches LinkedIn."""
+
+    SUGGESTED = "suggested"  # drafted, not sent yet
+    NOTE_SENT = "note_sent"  # you sent the connection request with the note
+    CONNECTED = "connected"  # they accepted
+    MESSAGED = "messaged"  # you sent the follow-up message
+    REPLIED = "replied"
+    SKIPPED = "skipped"
 
 
 class ContactType(StrEnum):
@@ -615,6 +642,66 @@ class JevDecisionLog(Base):
         Index("ix_jev_decision_logs_subject", "subject_type", "subject_id"),
         CheckConstraint("confidence >= 0 AND confidence <= 1", name="confidence_unit_range"),
     )
+
+
+class Application(TimestampMixin, Base):
+    """One manual application per job. Answers are drafts the user can edit in the form before submitting."""
+
+    __tablename__ = "applications"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), unique=True, index=True)
+    status: Mapped[ApplicationStatus] = mapped_column(
+        _enum_column(ApplicationStatus),
+        default=ApplicationStatus.READY,
+        server_default=ApplicationStatus.READY.value,
+        index=True,
+    )
+    page_url: Mapped[str | None] = mapped_column(Text)
+    # [{question, answer, needs_user, reason}] as last drafted for this form
+    answers: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
+    filled_fields: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
+    left_for_user: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
+    model_version: Mapped[str | None] = mapped_column(String(120))
+    opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    filled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    skipped_reason: Mapped[str | None] = mapped_column(String(255))
+
+    job: Mapped[Job] = relationship()
+
+
+class LinkedInTask(TimestampMixin, Base):
+    """One person to reach on LinkedIn for one job. Text is copied and sent by the user, never automated."""
+
+    __tablename__ = "linkedin_tasks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    target_role: Mapped[str] = mapped_column(String(120), nullable=False)  # "Engineering Manager", ...
+    why: Mapped[str | None] = mapped_column(Text)
+    search_url: Mapped[str] = mapped_column(Text, nullable=False)  # LinkedIn people-search link the user opens
+    person_name: Mapped[str | None] = mapped_column(String(255))
+    profile_url: Mapped[str | None] = mapped_column(Text)
+    connection_note: Mapped[str] = mapped_column(Text, nullable=False)  # <= 300 characters
+    message_after_accept: Mapped[str] = mapped_column(Text, nullable=False)
+    followup_message: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[LinkedInTaskStatus] = mapped_column(
+        _enum_column(LinkedInTaskStatus),
+        default=LinkedInTaskStatus.SUGGESTED,
+        server_default=LinkedInTaskStatus.SUGGESTED.value,
+        index=True,
+    )
+    note_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    messaged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    followup_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    remind_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    model_version: Mapped[str | None] = mapped_column(String(120))
+
+    job: Mapped[Job] = relationship()
+
+    __table_args__ = (UniqueConstraint("job_id", "target_role"),)
 
 
 class SystemFlag(Base):

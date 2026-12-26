@@ -7,7 +7,7 @@
 param([switch]$NoBrowser)
 
 $ErrorActionPreference = "Continue"
-$Root = $PSScriptRoot
+$Root = Split-Path -Parent $PSScriptRoot  # this script lives in scripts\; the project is one level up
 Set-Location -Path $Root
 $Venv = Join-Path $Root "backend\.venv"
 $Py = Join-Path $Venv "Scripts\python.exe"

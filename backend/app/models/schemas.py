@@ -11,7 +11,7 @@ enforced in code (QA deterministic checks) rather than in the schema.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
@@ -88,7 +88,9 @@ class FetchReport(BaseModel):
     errors: list[BoardError] = Field(default_factory=list)
     fetched_total: int = 0  # before the role filter and in-batch dedup
     filtered_out: int = 0
+    too_old: int = 0  # posted more than MAX_JOB_AGE_DAYS ago
     duplicates_in_batch: int = 0
+    skipped_sources: list[str] = Field(default_factory=list)  # throttled this run (quota-limited sources)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -202,6 +204,7 @@ class JobBrief(BaseModel):
     jd_text: str
     source_url: str
     apply_url: str | None = None
+    outreach_mode: Literal["direct", "referral"] = "direct"
 
 
 class JDProblems(BaseModel):
@@ -330,6 +333,7 @@ class WriterRequest(BaseModel):
     """Input to the outreach writer."""
 
     sequence_step: SequenceStep = SequenceStep.INITIAL
+    outreach_mode: Literal["direct", "referral"] = "direct"
     job: JobBrief
     jd_problems: JDProblems | None = None
     contact: dict[str, Any]

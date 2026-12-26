@@ -16,6 +16,10 @@ import asyncio
 import hmac
 import json
 import logging
+import os
+import re
+import socket
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
@@ -23,8 +27,11 @@ from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, HttpUrl
 from sqlalchemy import Select, func, select
+from redis import exceptions as redis_exc
+from sqlalchemy import exc as sqlalchemy_exc
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
@@ -32,6 +39,7 @@ from app.core.database import check_db, init_db, session_scope
 from app.core.events import CHANNEL, publish_event
 from app.core.security import REDIS_PREFIX, OutboundGuard, get_redis
 from app.models.entities import (
+    ApprovalKind,
     ApprovalRequest,
     ApprovalStatus,
     Company,
@@ -69,6 +77,22 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title=settings.app_name, version="1.0.0", lifespan=lifespan)
+
+
+@app.exception_handler(socket.gaierror)  # DNS lookup failed
+@app.exception_handler(ConnectionError)  # refused / reset / aborted
+@app.exception_handler(TimeoutError)
+@app.exception_handler(redis_exc.ConnectionError)
+@app.exception_handler(redis_exc.TimeoutError)
+@app.exception_handler(sqlalchemy_exc.OperationalError)
+@app.exception_handler(sqlalchemy_exc.InterfaceError)
+async def database_unreachable(request: Request, exc: Exception) -> JSONResponse:
+    """A network blip to Neon or Redis (DNS failure, dropped connection, compute waking up) is temporary:
+    answer 503 so the dashboard shows "try again" instead of a generic server error."""
+    log.warning("%s %s: backing service unreachable (%s: %s)", request.method, request.url.path, type(exc).__name__, exc)
+    is_redis = isinstance(exc, (redis_exc.ConnectionError, redis_exc.TimeoutError))
+    detail = "Redis temporarily unreachable." if is_redis else "Database temporarily unreachable. Try again in a moment."
+    return JSONResponse(status_code=503, content={"detail": detail})
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -102,6 +126,41 @@ def _tasks() -> Any:
     from app.workers import tasks
 
     return tasks
+
+
+# In-process fallback runner when Redis / Celery workers are unavailable.
+_background_tasks: set[asyncio.Task[Any]] = set()
+_local_decision_locks: set[int] = set()
+
+
+def _redis_disabled() -> bool:
+    return os.environ.get("REDIS_DISABLED", "").strip().lower() in ("1", "true", "yes")
+
+
+def _spawn_background(name: str, coro: Any) -> str:
+    task_id = f"local-{uuid.uuid4().hex[:12]}"
+
+    async def runner() -> None:
+        try:
+            await coro
+        except Exception:
+            log.exception("In-process background task %s (%s) failed", name, task_id)
+
+    task = asyncio.create_task(runner(), name=name)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task_id
+
+
+def _dispatch(celery_task: Any, args: tuple[Any, ...], name: str, fallback: Any) -> tuple[str, str]:
+    """Queue on Celery when Redis is available; otherwise run inside the API process."""
+    if not _redis_disabled():
+        try:
+            result = celery_task.delay(*args)
+            return str(result.id), "celery"
+        except Exception as exc:
+            log.warning("Celery unavailable for %s (%s); running in-process instead.", name, exc)
+    return _spawn_background(name, fallback()), "in-process"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -205,6 +264,7 @@ def _job_row(job: Job, company: Company) -> dict[str, Any]:
         "posted_at": _iso(job.posted_at),
         "created_at": _iso(job.created_at),
         "has_pipeline": job.langgraph_thread_id is not None,
+        "outreach_mode": "referral" if (job.fit_rationale or {}).get("outreach_mode") == "referral" else "direct",
     }
 
 
@@ -299,14 +359,20 @@ async def start_job_pipeline(job_id: int) -> dict[str, Any]:
         if job is None:
             raise HTTPException(404, "job not found")
         job.langgraph_thread_id = job.langgraph_thread_id or thread_id_for(job_id)
-    task = _tasks().run_job_pipeline.delay(job_id)
-    return {"job_id": job_id, "task_id": task.id}
+    tasks = _tasks()
+    task_id, runner = _dispatch(
+        tasks.run_job_pipeline, (job_id,), f"pipeline:start:{job_id}", lambda: tasks._graph_call(job_id, "start")
+    )
+    return {"job_id": job_id, "task_id": task_id, "runner": runner}
 
 
 @app.post("/api/jobs/{job_id}/retry", dependencies=[Auth], status_code=202)
 async def retry_job_pipeline(job_id: int) -> dict[str, Any]:
-    task = _tasks().retry_pipeline.delay(job_id)
-    return {"job_id": job_id, "task_id": task.id}
+    tasks = _tasks()
+    task_id, runner = _dispatch(
+        tasks.retry_pipeline, (job_id,), f"pipeline:retry:{job_id}", lambda: tasks._graph_call(job_id, "retry")
+    )
+    return {"job_id": job_id, "task_id": task_id, "runner": runner}
 
 
 class ManualJobIn(BaseModel):
@@ -318,6 +384,7 @@ class ManualJobIn(BaseModel):
     apply_url: HttpUrl | None = None
     location: str | None = Field(default=None, max_length=500)
     remote_type: Literal["remote", "hybrid", "onsite", "unknown"] = "unknown"
+    outreach_mode: Literal["direct", "referral"] = "direct"
     start_pipeline: bool = True
 
 
@@ -338,11 +405,132 @@ async def add_manual_job(body: ManualJobIn) -> dict[str, Any]:
     async with session_scope() as session:
         new_ids, known = await persist_jobs(session, [job])
         if not new_ids:
-            existing = await session.scalar(select(Job.id).where(Job.dedup_hash == job.dedup_hash))
-            return {"job_id": existing, "created": False}
+            existing = await session.get(
+                Job, await session.scalar(select(Job.id).where(Job.dedup_hash == job.dedup_hash))
+            )
+            if existing is not None and body.outreach_mode == "referral":
+                existing.fit_rationale = {**(existing.fit_rationale or {}), "outreach_mode": "referral"}
+            return {"job_id": existing.id if existing else None, "created": False, "outreach_mode": body.outreach_mode}
+        created_job = await session.get(Job, new_ids[0])
+        if created_job is not None:
+            created_job.fit_rationale = {**(created_job.fit_rationale or {}), "outreach_mode": body.outreach_mode}
     if body.start_pipeline:
         await start_job_pipeline(new_ids[0])
-    return {"job_id": new_ids[0], "created": True}
+    return {"job_id": new_ids[0], "created": True, "outreach_mode": body.outreach_mode}
+
+
+@app.post("/api/jobs/{job_id}/applied", dependencies=[Auth])
+async def mark_job_applied(job_id: int) -> dict[str, Any]:
+    """Record that you manually submitted the application form (from the extension or dashboard)."""
+    now = datetime.now(timezone.utc)
+    async with session_scope() as session:
+        job = await session.get(Job, job_id, with_for_update=True)
+        if job is None:
+            raise HTTPException(404, "job not found")
+        job.fit_rationale = {**(job.fit_rationale or {}), "applied_manually": True, "applied_at": now.isoformat()}
+        if job.status in (PipelineStatus.DISCOVERED, PipelineStatus.DRAFTED, PipelineStatus.QA_FAILED):
+            job.status = PipelineStatus.CLOSED
+        pending_contacts = (
+            await session.execute(
+                select(ApprovalRequest).where(
+                    ApprovalRequest.job_id == job_id,
+                    ApprovalRequest.status == ApprovalStatus.PENDING,
+                    ApprovalRequest.kind == ApprovalKind.SUBMIT_APPLICATION,
+                )
+            )
+        ).scalars().all()
+        for approval in pending_contacts:
+            approval.status = ApprovalStatus.APPROVED
+            approval.decided_at = now
+            approval.decided_by = "owner"
+            approval.decision_note = "applied_manually"
+    await publish_event("pipeline_updated", job_id=job_id, status="applied_manually")
+    return {"job_id": job_id, "applied": True, "applied_at": now.isoformat()}
+
+
+@app.get("/api/jobs/{job_id}/referral", dependencies=[Auth])
+async def job_referral(job_id: int) -> dict[str, Any]:
+    """Referral & outreach package for a job: drafted email (if ready), contact, approval id, and short DM."""
+    from app.agents.adk_agents.outreach_writer_agent import build_short_referral_dm
+    from app.agents.langchain_rag import load_profile
+    from app.services.ats_connectors import extract_tech_stack
+
+    profile = load_profile()
+    async with session_scope() as session:
+        row = (await session.execute(select(Job, Company).join(Company).where(Job.id == job_id))).first()
+        if row is None:
+            raise HTTPException(404, "job not found")
+        job, company = row
+        drafted = (
+            await session.execute(
+                select(Outreach)
+                .options(selectinload(Outreach.contact))
+                .where(Outreach.job_id == job_id)
+                .order_by(Outreach.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        pending_approval = (
+            await session.execute(
+                select(ApprovalRequest)
+                .where(ApprovalRequest.job_id == job_id, ApprovalRequest.status == ApprovalStatus.PENDING)
+                .order_by(ApprovalRequest.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    selected_slugs = (drafted.selected_evidence_slugs if drafted else None) or []
+    projects = [e for e in profile.evidence_bank if e.slug in selected_slugs] or profile.evidence_bank[:2]
+    candidate_stack = set(extract_tech_stack(" ".join(profile.all_skills)))
+    matched_stack = [t for t in (job.tech_stack or []) if t in candidate_stack]
+    contact_first = drafted.contact.first_name if drafted and drafted.contact else None
+    dm = build_short_referral_dm(
+        job_title=job.title,
+        company=company.name,
+        apply_url=job.apply_url or job.source_url,
+        profile=profile,
+        project_names=[p.name for p in projects],
+        contact_first_name=contact_first,
+        matched_stack=matched_stack,
+    )
+    rationale = job.fit_rationale or {}
+    jev_fit = rationale.get("jev_fit") if isinstance(rationale.get("jev_fit"), dict) else None
+    return {
+        "job_id": job.id,
+        "title": job.title,
+        "company": company.name,
+        "status": _enum(job.status),
+        "outreach_mode": "referral" if rationale.get("outreach_mode") == "referral" else "direct",
+        "fit_tier": _enum(job.fit_tier),
+        "fit_probability": job.fit_probability,
+        "fit_reason": jev_fit.get("reason") if jev_fit else job.deterministic_reject_reason,
+        "has_pipeline": job.langgraph_thread_id is not None,
+        "applied_manually": bool(rationale.get("applied_manually")),
+        "pending_approval_id": pending_approval.id if pending_approval else None,
+        "pending_approval_type": (pending_approval.payload or {}).get("type") if pending_approval else None,
+        "contact": (
+            {
+                "email": drafted.contact.email,
+                "full_name": drafted.contact.full_name,
+                "first_name": drafted.contact.first_name,
+                "role_title": drafted.contact.role_title,
+            }
+            if drafted and drafted.contact
+            else None
+        ),
+        "referral_email": (
+            {
+                "outreach_id": drafted.id,
+                "status": _enum(drafted.status),
+                "subject": drafted.subject,
+                "body": drafted.body,
+                "gmail_draft_id": drafted.gmail_draft_id,
+                "sent_at": _iso(drafted.sent_at),
+            }
+            if drafted
+            else None
+        ),
+        "dm_message": dm,
+    }
 
 
 # --------------------------------------------------------------------------------------------------
@@ -428,8 +616,28 @@ async def decide(approval_id: int, body: dict[str, Any], response: Response) -> 
         raise HTTPException(422, str(exc)) from exc
 
     # One decision per approval, even with double clicks or two open tabs.
-    if not await get_redis().set(f"{REDIS_PREFIX}:decision:{approval_id}", "1", nx=True, ex=300):
-        raise HTTPException(409, "a decision for this approval is already being processed")
+    lock_key = f"{REDIS_PREFIX}:decision:{approval_id}"
+    used_redis_lock = False
+    if not _redis_disabled():
+        try:
+            if not await get_redis().set(lock_key, "1", nx=True, ex=300):
+                raise HTTPException(409, "a decision for this approval is already being processed")
+            used_redis_lock = True
+        except HTTPException:
+            raise
+        except Exception:
+            log.warning("Redis unavailable for decision lock %s; using in-process lock.", approval_id)
+    if not used_redis_lock:
+        if approval_id in _local_decision_locks:
+            raise HTTPException(409, "a decision for this approval is already being processed")
+        _local_decision_locks.add(approval_id)
+
+    async def release_lock() -> None:
+        if used_redis_lock:
+            with suppress(Exception):
+                await get_redis().delete(lock_key)
+        else:
+            _local_decision_locks.discard(approval_id)
 
     if approval.payload.get("type") == FOLLOWUP:
         tasks = _tasks()
@@ -439,16 +647,35 @@ async def decide(approval_id: int, body: dict[str, Any], response: Response) -> 
                 settings=settings, sender_name=tasks._sender_name(),
             )
         except DecisionError as exc:
-            await get_redis().delete(f"{REDIS_PREFIX}:decision:{approval_id}")
+            await release_lock()
             raise HTTPException(422, str(exc)) from exc
+        except Exception:
+            await release_lock()
+            raise
         return {"approval_id": approval_id, **result}
 
     if approval.job_id is None:
+        await release_lock()
         raise HTTPException(409, "approval is not linked to a job pipeline")
-    task = _tasks().resume_pipeline.delay(approval.job_id, decision.model_dump(mode="json"))
+    tasks = _tasks()
+    dumped = decision.model_dump(mode="json")
+
+    async def resume_in_process() -> None:
+        try:
+            await tasks._graph_call(approval.job_id, "resume", dumped)
+        finally:
+            await release_lock()
+
+    try:
+        task_id, runner = _dispatch(
+            tasks.resume_pipeline, (approval.job_id, dumped), f"pipeline:resume:{approval.job_id}", resume_in_process
+        )
+    except Exception:
+        await release_lock()
+        raise
     await publish_event("approval_submitted", approval_id=approval_id, job_id=approval.job_id)
     response.status_code = status.HTTP_202_ACCEPTED
-    return {"approval_id": approval_id, "job_id": approval.job_id, "status": "resuming", "task_id": task.id}
+    return {"approval_id": approval_id, "job_id": approval.job_id, "status": "resuming", "task_id": task_id, "runner": runner}
 
 
 # --------------------------------------------------------------------------------------------------
@@ -547,10 +774,40 @@ async def research_reports(limit: int = Query(default=10, ge=1, le=50)) -> list[
     ]
 
 
+@app.get("/api/criteria", dependencies=[Auth])
+async def criteria() -> dict[str, Any]:
+    """The search criteria: the last weekly snapshot (with what changed), or the live values before the first one."""
+    from app.services.criteria import CRITERIA_KEY, search_criteria
+
+    if not _redis_disabled():
+        with suppress(Exception):
+            raw = await get_redis().get(CRITERIA_KEY)
+            if raw:
+                return json.loads(raw)
+    return {**search_criteria(), "updated_at": None, "changes": [], "previous_updated_at": None}
+
+
+@app.post("/api/criteria/refresh", dependencies=[Auth])
+async def criteria_refresh() -> dict[str, Any]:
+    from app.services.criteria import refresh_criteria, search_criteria
+
+    if not _redis_disabled():
+        try:
+            snapshot = await refresh_criteria(get_redis())
+            await publish_event("criteria_updated", experience_years=snapshot["experience_years"], changes=snapshot["changes"])
+            return snapshot
+        except Exception:
+            log.warning("Redis unavailable for criteria refresh; returning live criteria.")
+    return {**search_criteria(), "updated_at": datetime.now(timezone.utc).isoformat(), "changes": [], "previous_updated_at": None}
+
+
 @app.post("/api/research/run", dependencies=[Auth], status_code=202)
 async def run_research() -> dict[str, Any]:
-    task = _tasks().run_market_research.delay("manual")
-    return {"task_id": task.id}
+    from app.agents.adk_agents.market_research_agent import run_market_research as run
+
+    tasks = _tasks()
+    task_id, runner = _dispatch(tasks.run_market_research, ("manual",), "research:manual", lambda: run(triggered_by="manual"))
+    return {"task_id": task_id, "runner": runner}
 
 
 @app.get("/api/reports/weekly", dependencies=[Auth])
@@ -585,12 +842,24 @@ async def weekly_report(days: int = Query(default=7, ge=1, le=90)) -> dict[str, 
 
 @app.post("/api/hunt/run", dependencies=[Auth], status_code=202)
 async def hunt_now() -> dict[str, Any]:
-    return {"task_id": _tasks().hunt_jobs.delay().id}
+    from app.agents.adk_agents.hunter_agent import run_hunt
+
+    tasks = _tasks()
+
+    async def hunt_local() -> None:
+        result = await run_hunt()
+        if result.new_job_ids:
+            await tasks._start_pending()
+
+    task_id, runner = _dispatch(tasks.hunt_jobs, (), "hunt:manual", hunt_local)
+    return {"task_id": task_id, "runner": runner}
 
 
 @app.post("/api/pipelines/start-pending", dependencies=[Auth], status_code=202)
 async def start_pending_now() -> dict[str, Any]:
-    return {"task_id": _tasks().start_pending_pipelines.delay().id}
+    tasks = _tasks()
+    task_id, runner = _dispatch(tasks.start_pending_pipelines, (), "pipelines:pending", tasks._start_pending)
+    return {"task_id": task_id, "runner": runner}
 
 
 class CompanyIn(BaseModel):
@@ -623,10 +892,115 @@ async def evidence_sync() -> dict[str, Any]:
     return {"task_id": _tasks().sync_evidence_bank.delay().id}
 
 
+class ExtensionEvaluateIn(BaseModel):
+    title: str = ""
+    company_name: str = ""
+    location: str | None = None
+    remote_type: Literal["remote", "hybrid", "onsite", "unknown"] = "unknown"
+    jd_text: str = ""
+    hires_in: str | None = None
+    relocation: str | None = None
+    visa_sponsorship: str | None = None
+
+
+@app.post("/api/extension/evaluate", dependencies=[Auth])
+async def extension_evaluate(body: ExtensionEvaluateIn) -> dict[str, Any]:
+    """Instant, free (zero-LLM) pre-check used by the Chrome extension before saving a job.
+    Reuses the exact backend rules so the popup decision always matches the pipeline."""
+    from app.agents.langchain_rag import load_profile
+    from app.agents.orchestrator_graph import INDIA_LOCATION_TOKENS, UNRELATED_CORE_STACKS
+    from app.models.entities import RemoteType
+    from app.services.ats_connectors import (
+        SENIOR_TITLE,
+        extract_tech_stack,
+        extract_years_required,
+        is_target_role,
+        normalize_location,
+    )
+    from app.services.criteria import remote_region_restriction
+
+    profile = load_profile()
+    title = body.title.strip()
+    location = (body.location or "").strip()
+    hires_in = (body.hires_in or "").strip()
+    jd = body.jd_text or ""
+    remote = RemoteType(body.remote_type)
+    combined_loc = hires_in or location
+
+    reasons: list[str] = []
+    warnings: list[str] = []
+
+    if not title:
+        reasons.append("Missing job title — re-scan or type the title.")
+    elif not is_target_role(title, exclude_senior=settings.exclude_senior_titles):
+        if settings.exclude_senior_titles and SENIOR_TITLE.search(title):
+            reasons.append(f"Senior/Lead title ('{title}') — excluded (your limit: {settings.required_years_limit} yrs).")
+        else:
+            reasons.append(f"Title '{title}' is outside your target roles (AI/ML, Full Stack, Backend, Frontend).")
+
+    years = extract_years_required(jd)
+    limit = settings.required_years_limit
+    if years.min_years is not None:
+        if not years.preferred_only and years.min_years > limit:
+            reasons.append(f"Asks for {years.min_years}+ years experience (your limit: {limit}).")
+        elif years.preferred_only and years.min_years > limit + 2:
+            warnings.append(f"Prefers {years.min_years}+ years experience (your limit: {limit}).")
+
+    job_stack = list(extract_tech_stack(f"{title}\n{jd}"))
+    candidate_stack = set(extract_tech_stack(" ".join(profile.all_skills)))
+    matched_skills = [t for t in job_stack if t in candidate_stack]
+    unrelated = sorted(set(job_stack) & UNRELATED_CORE_STACKS)
+    if unrelated and not matched_skills:
+        reasons.append(f"Core stack {unrelated} has no overlap with your stack.")
+
+    restriction = None
+    if remote in (RemoteType.REMOTE, RemoteType.UNKNOWN):
+        restriction = remote_region_restriction(combined_loc, title)
+        if restriction:
+            reasons.append(f"Remote restricted to {restriction} (not open to India).")
+    elif location:
+        norm_loc = normalize_location(location, remote).lower()
+        if norm_loc not in ("", "unknown") and not any(tok in norm_loc for tok in INDIA_LOCATION_TOKENS):
+            reasons.append(f"{remote.value.title()} role in '{location}' (outside India).")
+
+    if body.visa_sponsorship and re.search(r"not available|no sponsorship|cannot sponsor", body.visa_sponsorship, re.I):
+        warnings.append("Visa sponsorship: Not available")
+    if body.relocation and re.search(r"not allowed|no relocation", body.relocation, re.I):
+        warnings.append("Relocation: Not allowed")
+
+    if not body.company_name.strip():
+        warnings.append("Company name missing — fill it in before saving.")
+    if len(jd.strip()) < 50:
+        warnings.append("Job description looks very short (< 50 chars).")
+
+    if reasons:
+        verdict = "SKIP"
+    elif warnings:
+        verdict = "REVIEW"
+    else:
+        verdict = "APPLY"
+
+    return {
+        "verdict": verdict,
+        "passed": not reasons,
+        "reasons": reasons,
+        "warnings": warnings,
+        "matched_skills": matched_skills,
+        "tech_stack": job_stack,
+        "min_years_required": years.min_years,
+        "years_evidence": years.evidence,
+        "required_years_limit": limit,
+        "experience_years": settings.experience_years,
+        "remote_restriction": restriction,
+    }
+
+
 @app.get("/api/extension/autofill/{job_id}", dependencies=[Auth])
 async def extension_autofill(job_id: int) -> dict[str, Any]:
     """Data for the Chrome extension to FILL an application form. It never submits; the human reviews and clicks."""
+    from app.agents.adk_agents.outreach_writer_agent import build_short_referral_dm
     from app.agents.langchain_rag import load_profile
+    from app.services.ats_connectors import extract_tech_stack
 
     profile = load_profile()
     ident = profile.identity
@@ -636,11 +1010,26 @@ async def extension_autofill(job_id: int) -> dict[str, Any]:
             raise HTTPException(404, "job not found")
         job, company = row
         drafted = await session.scalar(
-            select(Outreach).where(Outreach.job_id == job_id).order_by(Outreach.created_at.desc()).limit(1)
+            select(Outreach)
+            .options(selectinload(Outreach.contact))
+            .where(Outreach.job_id == job_id)
+            .order_by(Outreach.created_at.desc())
+            .limit(1)
         )
     first, _, last = (ident.full_name or "").partition(" ")
     projects = [e for e in profile.evidence_bank if e.slug in ((drafted.selected_evidence_slugs if drafted else None) or [])]
     projects = projects or profile.evidence_bank[:2]
+    candidate_stack = set(extract_tech_stack(" ".join(profile.all_skills)))
+    matched_stack = [t for t in (job.tech_stack or []) if t in candidate_stack]
+    dm_message = build_short_referral_dm(
+        job_title=job.title,
+        company=company.name,
+        apply_url=job.apply_url or job.source_url,
+        profile=profile,
+        project_names=[p.name for p in projects],
+        contact_first_name=drafted.contact.first_name if drafted and drafted.contact else None,
+        matched_stack=matched_stack,
+    )
     return {
         "job": {"id": job.id, "title": job.title, "company": company.name, "apply_url": job.apply_url or job.source_url},
         "fields": {
@@ -664,8 +1053,60 @@ async def extension_autofill(job_id: int) -> dict[str, Any]:
             ),
             "relevant_projects": [{"name": p.name, "summary": p.summary, "claims": p.verified_claims} for p in projects],
         },
+        "outreach_mode": "referral" if (job.fit_rationale or {}).get("outreach_mode") == "referral" else "direct",
+        "dm_message": dm_message,
+        "referral_email": (
+            {"subject": drafted.subject, "body": drafted.body, "status": _enum(drafted.status)}
+            if drafted
+            else None
+        ),
         "policy": {"auto_submit": False, "note": "Review every field. The extension fills; you submit."},
     }
+
+
+# --------------------------------------------------------------------------------------------------
+# Job-alert emails (LinkedIn / Naukri / Wellfound alerts in your own inbox -> jobs)
+# --------------------------------------------------------------------------------------------------
+
+
+@app.get("/api/alerts/status", dependencies=[Auth])
+async def alerts_status() -> dict[str, Any]:
+    from app.services.job_alerts import LAST_RUN_KEY, gmail_query
+
+    last = None
+    with suppress(Exception):
+        raw = await get_redis().get(LAST_RUN_KEY)
+        last = json.loads(raw) if raw else None
+    return {
+        "enabled": settings.job_alerts_enabled,
+        "gmail_connected": settings.gmail_token_path.exists(),
+        "senders": settings.job_alert_senders,
+        "query": gmail_query(settings),
+        "last_run": last,
+    }
+
+
+@app.post("/api/alerts/sync", dependencies=[Auth], status_code=202)
+async def alerts_sync() -> dict[str, Any]:
+    if not settings.gmail_token_path.exists():
+        raise HTTPException(409, "Connect Gmail first: run scripts/gmail_authorize.py (see SETUP.md).")
+    from app.services.job_alerts import sync_job_alerts as sync_alerts
+
+    tasks = _tasks()
+    redis_arg = None if _redis_disabled() else get_redis()
+    task_id, runner = _dispatch(tasks.sync_job_alerts, (), "alerts:sync", lambda: sync_alerts(redis=redis_arg))
+    return {"task_id": task_id, "runner": runner}
+
+
+# Assisted applications (Apply page + Chrome extension). See app/apply_api.py.
+from app.apply_api import router as apply_router  # noqa: E402
+
+app.include_router(apply_router, dependencies=[Auth])
+
+# LinkedIn outreach assistant (drafts + reminders; you send). See app/linkedin_api.py.
+from app.linkedin_api import router as linkedin_router  # noqa: E402
+
+app.include_router(linkedin_router, dependencies=[Auth])
 
 
 # --------------------------------------------------------------------------------------------------
@@ -706,8 +1147,24 @@ async def events(websocket: WebSocket, token: str | None = Query(default=None)) 
         await websocket.close(code=4401)
         return
     await websocket.accept()
+    if _redis_disabled():
+        # Live pub/sub needs Redis; keep the socket quiet until the dashboard closes it.
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            return
     pubsub = get_redis().pubsub()
-    await pubsub.subscribe(CHANNEL)
+    try:
+        await pubsub.subscribe(CHANNEL)
+    except Exception:
+        with suppress(Exception):
+            await pubsub.aclose()
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            return
 
     async def forward() -> None:
         async for message in pubsub.listen():
@@ -721,7 +1178,7 @@ async def events(websocket: WebSocket, token: str | None = Query(default=None)) 
     tasks = [asyncio.create_task(forward()), asyncio.create_task(drain())]
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, Exception):
         pass
     finally:
         for t in tasks:

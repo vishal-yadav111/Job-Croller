@@ -1,6 +1,6 @@
 # JobPilot OS - stop every service started by start.bat. Your data (database, settings) is kept.
 
-$Root = $PSScriptRoot
+$Root = Split-Path -Parent $PSScriptRoot  # this script lives in scripts\; the project is one level up
 $PidFile = Join-Path $Root ".run\pids.txt"
 
 if (-not (Test-Path $PidFile)) {

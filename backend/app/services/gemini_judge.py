@@ -19,6 +19,7 @@ when this backend is active: more borderline decisions are routed to you instead
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -30,7 +31,13 @@ from google.genai import types
 from typesafe_sdk import Choice, ChoiceAnswer, Noul, NoulAnswer, Score, ScoreAnswer, SystemOneResponse, Usage
 
 from app.core.config import Settings, settings as default_settings
-from app.services.llm_providers import clean_json_text, fallback_llms, is_fallback_error, schema_instruction
+from app.services.llm_providers import (
+    ProviderUnavailable,
+    clean_json_text,
+    fallback_llms,
+    is_fallback_error,
+    schema_instruction,
+)
 
 log = logging.getLogger(__name__)
 
@@ -128,6 +135,12 @@ class LlmJudgeClient:
         self._backups = fallback_llms(self.settings)
 
     async def _gemini(self, prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], str, Any]:
+        try:
+            return await asyncio.wait_for(self._gemini_call(prompt, schema), timeout=self.settings.gemini_timeout_seconds)
+        except TimeoutError as exc:
+            raise ProviderUnavailable(f"gemini gave no answer within {self.settings.gemini_timeout_seconds:.0f}s", 504) from exc
+
+    async def _gemini_call(self, prompt: str, schema: dict[str, Any]) -> tuple[dict[str, Any], str, Any]:
         response = await self._client.aio.models.generate_content(
             model=self.model,
             contents=prompt,

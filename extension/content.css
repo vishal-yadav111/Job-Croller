@@ -1,0 +1,9 @@
+/* JobPilot Apply Assistant: field highlights on the application page. */
+.jp-filling { outline: 2px solid #0b5cff !important; outline-offset: 2px !important; transition: outline-color .2s; }
+.jp-done { outline: 2px solid #1a7f37 !important; outline-offset: 2px !important; }
+.jp-needs { outline: 2px dashed #bf8700 !important; outline-offset: 2px !important; background-color: #fff8c5 !important; }
+.jp-badge {
+  display: block !important; margin: 4px 0 8px !important; padding: 3px 8px !important; border-radius: 6px !important;
+  font: 600 12px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif !important;
+  color: #7d4e00 !important; background: #fff8c5 !important; border: 1px solid #d4a72c !important; width: fit-content !important;
+}

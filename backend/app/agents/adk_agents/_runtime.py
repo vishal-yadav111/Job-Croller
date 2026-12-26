@@ -56,7 +56,8 @@ def ensure_gemini_env(settings: Settings | None = None, *, require_gemini: bool 
         os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
         return
     if s.google_api_key is not None:
-        os.environ.setdefault("GOOGLE_API_KEY", s.google_api_key.get_secret_value())
+        # .env wins over a stale GOOGLE_API_KEY left in the Windows environment.
+        os.environ["GOOGLE_API_KEY"] = s.google_api_key.get_secret_value()
         return
     if os.environ.get("GOOGLE_API_KEY"):
         return
@@ -106,8 +107,11 @@ async def run_agent(
     """
     s = settings or default_settings
     ensure_gemini_env(s, require_gemini=require_gemini)
-    if not require_gemini:
-        timeout_s += fallback_timeout_s(s)  # room for Groq / Ollama to take over a failed Gemini call
+    if not require_gemini and s.gemini_configured and fallback_timeout_s(s):
+        # Gemini may use its whole deadline before a backup takes over; the backups then need their own time.
+        timeout_s = max(timeout_s, s.gemini_timeout_seconds) + fallback_timeout_s(s)
+    elif not require_gemini:
+        timeout_s += fallback_timeout_s(s)
     session_service = InMemorySessionService()
     runner = Runner(app_name=APP_NAME, agent=agent, session_service=session_service)
     session = await session_service.create_session(

@@ -6,6 +6,7 @@ that a bad .env fails at startup instead of silently sending more email than int
 
 from __future__ import annotations
 
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -104,6 +105,8 @@ class Settings(BaseSettings):
     # --- LLM fallbacks: Gemini -> Groq -> local Ollama ---------------------------
     # Each provider is used only when configured. A provider that fails (quota, outage, retired model,
     # bad key) hands the same request to the next one; which provider answered is logged per call.
+    # A Gemini call with no answer after this long is handed to the next provider (Gemini can hang under load).
+    gemini_timeout_seconds: float = Field(default=60.0, gt=0, le=900)
     groq_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-120b"
     groq_base_url: str = "https://api.groq.com/openai/v1"
@@ -151,9 +154,17 @@ class Settings(BaseSettings):
     research_weekday: int = Field(default=0, ge=0, le=6)  # 0 = Monday
     research_hour: int = Field(default=8, ge=0, le=23)
 
-    # --- Deterministic tech-fit filter ----------------------------------------
+    # --- Search criteria (re-computed weekly; see `search_criteria()` in app/services/criteria.py) ----------
+    # Experience: from CAREER_START_DATE when set (grows on its own as time passes), else the fixed number.
     candidate_years_experience: int = Field(default=2, ge=0, le=40)
-    max_required_years: int = Field(default=4, ge=1, le=40)
+    career_start_date: date | None = None  # YYYY-MM or YYYY-MM-DD of your first full-time role
+    # Hunt one step above your level: 2 years of experience -> jobs asking for up to 3 years.
+    experience_stretch_years: int = Field(default=1, ge=0, le=5)
+    max_required_years: int | None = Field(default=None, ge=1, le=40)  # fixed override; empty = experience + stretch
+    max_job_age_days: int = Field(default=7, ge=0, le=90)  # postings older than this are ignored (0 = no limit)
+    # "Senior", "Sr." and "Lead" titles usually ask for 4-5+ years; skip them unless you turn this off.
+    exclude_senior_titles: bool = True
+    criteria_refresh_hour: int = Field(default=7, ge=0, le=23)  # weekly, on RESEARCH_WEEKDAY, before the report
 
     # --- Outbound guardrails ---------------------------------------------------
     daily_send_cap: int = Field(default=20, ge=1, le=HARD_MAX_DAILY_SENDS)
@@ -191,12 +202,41 @@ class Settings(BaseSettings):
     workable_boards: CsvList = Field(default_factory=list)
     rss_feeds: CsvList = Field(default_factory=list)
     serpapi_api_key: SecretStr | None = None
+    serpapi_interval_hours: int = Field(default=24, ge=1, le=168)  # Google Jobs searches use a monthly quota
+    # More public job sources (no scraping: each is an official API or feed).
+    remotive_categories: CsvList = Field(default_factory=lambda: ["software-dev"])  # empty = off
+    hn_whos_hiring: bool = True  # Hacker News monthly "Ask HN: Who is hiring?" thread
+    # Jooble job search API (free key: jooble.org/api/about). Aggregates thousands of boards, strong in India.
+    jooble_api_key: SecretStr | None = None
+    jooble_location: str = "India"
+    jooble_interval_hours: int = Field(default=12, ge=1, le=168)
+    # JSearch on RapidAPI (free tier): Google-for-Jobs data from LinkedIn, Indeed, Glassdoor, company sites.
+    jsearch_api_key: SecretStr | None = None
+    jsearch_country: str = "in"
+    jsearch_interval_hours: int = Field(default=24, ge=1, le=168)
+    # LinkedIn outreach assistant: drafts only, you send. Free accounts allow ~200-character invitation notes.
+    linkedin_note_max_chars: int = Field(default=200, ge=100, le=300)
+    linkedin_followup_days: int = Field(default=4, ge=2, le=14)
+    # Job-alert emails in your own Gmail (LinkedIn / Naukri / Wellfound / Indeed alerts) become jobs.
+    job_alerts_enabled: bool = True
+    job_alerts_lookback_days: int = Field(default=8, ge=1, le=30)
+    job_alert_senders: CsvList = Field(
+        default_factory=lambda: [
+            "linkedin.com", "naukri.com", "wellfound.com", "angel.co", "indeed.com", "instahyre.com",
+            "foundit.in", "glassdoor.com", "cutshort.io", "hirist.tech", "iimjobs.com",
+        ]
+    )
+    adzuna_app_id: str | None = None  # free key at developer.adzuna.com; aggregates Indian job boards
+    adzuna_app_key: SecretStr | None = None
+    adzuna_country: str = "in"
     hunter_api_key: SecretStr | None = None
     apollo_api_key: SecretStr | None = None
     http_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
 
     # --- Candidate -------------------------------------------------------------
     candidate_profile_path: Path = Path("./data/candidate_profile.json")
+    # PDF the Chrome extension attaches to application forms (you still review and submit yourself).
+    resume_path: Path = Path("./data/resume.pdf")
 
     @field_validator(
         "cors_origins",
@@ -206,7 +246,9 @@ class Settings(BaseSettings):
         "ashby_boards",
         "workable_boards",
         "rss_feeds",
+        "job_alert_senders",
         "enrichment_tiers",
+        "remotive_categories",
         mode="before",
     )
     @classmethod
@@ -238,10 +280,17 @@ class Settings(BaseSettings):
     def _psycopg_url(cls, value: object) -> object:
         return _to_psycopg_url(value) if isinstance(value, str) and value else value
 
-    @field_validator("candidate_profile_path", "gmail_credentials_path", "gmail_token_path", mode="after")
+    @field_validator("candidate_profile_path", "resume_path", "gmail_credentials_path", "gmail_token_path", mode="after")
     @classmethod
     def _from_project_root(cls, value: Path) -> Path:
         return value if value.is_absolute() else (PROJECT_ROOT / value).resolve()
+
+    @field_validator("career_start_date", mode="before")
+    @classmethod
+    def _year_month(cls, value: object) -> object:
+        if isinstance(value, str) and len(value.strip()) == 7:  # "2024-06" -> first of that month
+            return f"{value.strip()}-01"
+        return value
 
     @field_validator("timezone")
     @classmethod
@@ -262,8 +311,10 @@ class Settings(BaseSettings):
             raise ValueError("SEND_WINDOW_START_HOUR must be earlier than SEND_WINDOW_END_HOUR")
         if self.email_min_words >= self.email_max_words:
             raise ValueError("EMAIL_MIN_WORDS must be lower than EMAIL_MAX_WORDS")
-        if self.max_required_years < self.candidate_years_experience:
-            raise ValueError("MAX_REQUIRED_YEARS cannot be lower than CANDIDATE_YEARS_EXPERIENCE")
+        if self.max_required_years is not None and self.max_required_years < self.experience_years:
+            raise ValueError("MAX_REQUIRED_YEARS cannot be lower than your years of experience")
+        if self.career_start_date is not None and self.career_start_date > date.today():
+            raise ValueError("CAREER_START_DATE is in the future")
         if not self.database_url.startswith("postgresql+asyncpg://"):
             raise ValueError("DATABASE_URL must be a PostgreSQL URL (postgresql://...)")
         self.checkpoint_database_url = self.checkpoint_database_url or _to_psycopg_url(self.database_url)
@@ -293,6 +344,21 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
+
+    @property
+    def experience_years(self) -> int:
+        """Whole years of experience: from CAREER_START_DATE when set, else CANDIDATE_YEARS_EXPERIENCE."""
+        if self.career_start_date is None:
+            return self.candidate_years_experience
+        today = date.today()
+        start = self.career_start_date
+        years = today.year - start.year - ((today.month, today.day) < (start.month, start.day))
+        return max(0, years)
+
+    @property
+    def required_years_limit(self) -> int:
+        """Jobs requiring more years than this are rejected before any model call."""
+        return self.max_required_years or self.experience_years + self.experience_stretch_years
 
     @property
     def gemini_configured(self) -> bool:

@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JobPilot OS Copilot</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="conn-dot" title="Connection status"></span>
+      <span>JobPilot <strong>Copilot</strong></span>
+    </div>
+    <span class="badge muted" id="mode-badge">Referral mode</span>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="job" role="tab">This Job</button>
+    <button class="tab" data-tab="shortlist" role="tab">Shortlist</button>
+    <button class="tab" data-tab="settings" role="tab">Settings</button>
+  </nav>
+
+  <main>
+    <!-- Banner for transient feedback -->
+    <div id="toast" class="toast hidden"></div>
+
+    <!-- TAB 1: THIS JOB -->
+    <section id="panel-job" class="panel active">
+      <div class="row-between">
+        <span class="label-hint">Extracts only this open tab when you click.</span>
+        <button id="btn-extract" class="btn btn-sm">Re-scan page</button>
+      </div>
+
+      <!-- Instant Decision Banner (free rule-based check matching backend filters) -->
+      <div id="decision-card" class="decision hidden">
+        <div class="row-between">
+          <strong id="dec-title">—</strong>
+          <span class="badge" id="dec-badge">—</span>
+        </div>
+        <ul id="dec-reasons" class="dec-list"></ul>
+        <div id="dec-skills" class="chips"></div>
+      </div>
+
+      <div class="field-grid">
+        <label class="field">
+          <span>Job title *</span>
+          <input id="f-title" type="text" placeholder="e.g. Full Stack Engineer" />
+        </label>
+        <label class="field">
+          <span>Company *</span>
+          <input id="f-company" type="text" placeholder="e.g. Razorpay" />
+        </label>
+        <label class="field">
+          <span>Company domain</span>
+          <input id="f-domain" type="text" placeholder="razorpay.com" />
+        </label>
+        <label class="field">
+          <span>Location</span>
+          <input id="f-location" type="text" placeholder="Remote / Gurugram" />
+        </label>
+        <label class="field">
+          <span>Work mode</span>
+          <select id="f-remote">
+            <option value="unknown">Unknown</option>
+            <option value="remote">Remote</option>
+            <option value="hybrid">Hybrid</option>
+            <option value="onsite">On-site</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Outreach goal</span>
+          <select id="f-outreach-mode">
+            <option value="referral" selected>Referral email / DM</option>
+            <option value="direct">Direct hiring email</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="field">
+        <span>Apply URL</span>
+        <input id="f-apply-url" type="url" placeholder="https://..." />
+      </label>
+
+      <label class="field">
+        <span class="row-between">
+          <span>Job description *</span>
+          <span class="tiny muted" id="jd-count">0 chars</span>
+        </span>
+        <textarea id="f-jd" rows="4" placeholder="Auto-filled from the page, or paste here (min 50 chars)."></textarea>
+      </label>
+
+      <div class="btn-row">
+        <button id="btn-save" class="btn btn-primary">Save &amp; Draft Referral Email</button>
+      </div>
+
+      <!-- Pipeline / Referral Package Card -->
+      <div id="referral-card" class="card hidden">
+        <div class="row-between">
+          <strong id="ref-title">Job #—</strong>
+          <span class="badge" id="ref-status">starting</span>
+        </div>
+        <div class="small muted" id="ref-meta"></div>
+
+        <div id="ref-contact" class="subbox hidden"></div>
+
+        <div id="ref-email-box" class="subbox hidden">
+          <div class="row-between">
+            <strong class="small">Referral email draft</strong>
+            <button class="btn btn-xs" id="btn-copy-email">Copy email</button>
+          </div>
+          <div class="tiny muted" id="ref-email-subj"></div>
+          <pre class="preview" id="ref-email-body"></pre>
+        </div>
+
+        <div id="ref-dm-box" class="subbox hidden">
+          <div class="row-between">
+            <strong class="small">Short referral DM (LinkedIn / Slack)</strong>
+            <button class="btn btn-xs" id="btn-copy-dm">Copy DM</button>
+          </div>
+          <pre class="preview" id="ref-dm-body"></pre>
+        </div>
+
+        <div class="btn-row wrap">
+          <button id="btn-autofill" class="btn btn-sm">Autofill form</button>
+          <button id="btn-applied" class="btn btn-sm">Mark as applied</button>
+          <a id="link-queue" class="btn btn-sm" target="_blank" rel="noreferrer">Open Queue</a>
+          <a id="link-job" class="btn btn-sm" target="_blank" rel="noreferrer">Job Detail</a>
+        </div>
+        <p class="tiny muted" id="ref-note">
+          Never auto-submits forms or auto-sends without approval in your Queue.
+        </p>
+      </div>
+    </section>
+
+    <!-- TAB 2: SHORTLIST -->
+    <section id="panel-shortlist" class="panel">
+      <div class="row-between">
+        <div class="seg" role="group">
+          <button class="seg-btn active" data-filter="awaiting">Queue</button>
+          <button class="seg-btn" data-filter="tier1">Tier 1</button>
+          <button class="seg-btn" data-filter="all">All</button>
+        </div>
+        <button id="btn-refresh-jobs" class="btn btn-sm">Refresh</button>
+      </div>
+      <div id="jobs-list" class="list"></div>
+    </section>
+
+    <!-- TAB 3: SETTINGS -->
+    <section id="panel-settings" class="panel">
+      <label class="field">
+        <span>Backend API URL</span>
+        <input id="s-api-url" type="url" placeholder="http://localhost:8000" />
+      </label>
+      <label class="field">
+        <span>Dashboard URL</span>
+        <input id="s-dash-url" type="url" placeholder="http://localhost:3000" />
+      </label>
+      <label class="field">
+        <span>API Token <span class="tiny muted">(optional, matches API_TOKEN in .env)</span></span>
+        <input id="s-token" type="password" autocomplete="off" placeholder="Leave blank if unset" />
+      </label>
+      <div class="btn-row">
+        <button id="btn-save-settings" class="btn btn-primary">Save &amp; Test</button>
+      </div>
+      <div id="settings-status" class="small muted"></div>
+    </section>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

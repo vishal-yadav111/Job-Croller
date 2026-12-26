@@ -79,7 +79,12 @@ def get_redis(settings: Settings | None = None) -> Redis:
     cached = _redis_clients.get(id(loop))
     if cached is not None and cached[0] is loop:
         return cached[1]
-    client = Redis.from_url((settings or default_settings).redis_url, decode_responses=True)
+    client = Redis.from_url(
+        (settings or default_settings).redis_url,
+        decode_responses=True,
+        socket_connect_timeout=3,
+        socket_timeout=5,
+    )
     # Drop clients belonging to loops that have since closed.
     for key, (old_loop, _) in list(_redis_clients.items()):
         if old_loop.is_closed():
@@ -176,8 +181,11 @@ class OutboundGuard:
     # --- kill-switches ---------------------------------------------------------------------------
 
     async def is_outbound_paused(self, session: AsyncSession) -> bool:
-        if await self.redis.get(_PAUSED_KEY) == "1":
-            return True
+        try:
+            if await self.redis.get(_PAUSED_KEY) == "1":
+                return True
+        except Exception:
+            pass  # Fall back to Postgres SystemFlag (the durable source of truth)
         flag = await session.get(SystemFlag, OUTBOUND_PAUSED_FLAG)
         return bool(flag and flag.value.get("paused"))
 
@@ -189,10 +197,13 @@ class OutboundGuard:
         else:
             flag.value = value
         await session.flush()
-        if paused:
-            await self.redis.set(_PAUSED_KEY, "1")
-        else:
-            await self.redis.delete(_PAUSED_KEY)
+        try:
+            if paused:
+                await self.redis.set(_PAUSED_KEY, "1")
+            else:
+                await self.redis.delete(_PAUSED_KEY)
+        except Exception:
+            pass  # Postgres already recorded the pause/resume state
 
     @staticmethod
     def thread_kill_key(gmail_thread_id: str) -> str:
@@ -256,7 +267,11 @@ class OutboundGuard:
 
     async def sends_today(self, session: AsyncSession, inbox: str) -> int:
         _, key = self._day_key(inbox)
-        cached = await self.redis.get(key)
+        cached: str | None = None
+        try:
+            cached = await self.redis.get(key)
+        except Exception:
+            pass  # Redis unavailable: count from Postgres
         db_count = await self.sends_today_db(session, inbox)
         return max(int(cached or 0), db_count)
 

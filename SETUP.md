@@ -88,3 +88,45 @@ Stop with **`stop.bat`**. To re-check your `.env` any time: `backend\.venv\Scrip
 3. **Credentials** → Create OAuth client → **Desktop app** → download JSON → save as `secrets\credentials.json`.
 4. Run `backend\.venv\Scripts\python scripts\gmail_authorize.py` and approve in the browser.
 5. Set `GMAIL_SENDER_EMAIL=you@gmail.com` in `.env`, then `stop.bat` and `start.bat`.
+
+
+## Apply to jobs with the browser extension (you click Submit)
+
+JobPilot decides which jobs you have a real chance at (your criteria + the AI fit check), opens each
+application in your own browser, and fills it while you watch: your details, your resume, and answers
+to the company's questions written from your verified projects. Salary, visa, notice-period, diversity
+and consent questions are left for you. **You** review and click Submit; JobPilot records it.
+
+1. Put your resume at `data/resume.pdf`.
+2. Chrome/Edge → `chrome://extensions` → Developer mode → **Load unpacked** → the `extension` folder.
+3. Extension Settings → API URL `http://localhost:8000` (+ `API_TOKEN` if set) → Save.
+4. Dashboard → **Apply** → **Open & fill**.
+
+Works only on company application pages (Greenhouse, Lever, Ashby, Workable). Company boards are
+configured in `.env` (`GREENHOUSE_BOARDS`, `LEVER_BOARDS`, `ASHBY_BOARDS`, `WORKABLE_BOARDS`).
+Details: `extension/README.md`.
+
+
+## More job sources (LinkedIn / Naukri listings without scraping)
+
+| Source | What it covers | Key in `.env` | Where to get it (free) |
+|---|---|---|---|
+| Google Jobs (SerpAPI) | LinkedIn, Naukri, Indeed, Glassdoor, career pages | `SERPAPI_API_KEY` (64 hex chars) | serpapi.com/manage-api-key |
+| JSearch (RapidAPI) | Google-for-Jobs data with direct apply links | `JSEARCH_API_KEY` | rapidapi.com → search "JSearch" → subscribe to the Basic (free) plan → copy `X-RapidAPI-Key` |
+| Jooble | Thousands of boards, strong in India | `JOOBLE_API_KEY` (a UUID) | jooble.org/api/about → request a key (sent by email) |
+| Adzuna | Indian job boards | `ADZUNA_APP_ID`, `ADZUNA_APP_KEY` | developer.adzuna.com |
+| Job-alert emails | Your own LinkedIn / Naukri / Wellfound / Indeed alerts | none (needs Gmail connected) | turn on job alerts in each site |
+
+Restart (`stop.bat`, `start.bat`) after adding keys. Quota-limited sources are throttled automatically
+(`*_INTERVAL_HOURS`). When a listing offers a company application page, JobPilot keeps that link so the
+extension can fill it.
+
+## LinkedIn outreach (you send)
+
+Dashboard → **Apply** → **LinkedIn** on a job. JobPilot suggests who to contact (engineering manager, an
+engineer on the team, a recruiter) with a LinkedIn people-search link, and drafts a connection note
+(≤ `LINKEDIN_NOTE_MAX_CHARS`, 200 for free accounts), a message for after they accept, and a follow-up.
+You open LinkedIn, pick the person, paste and send, then mark it in **LinkedIn outreach**; JobPilot reminds
+you when a follow-up is due. The extension popup shows the same to-do list with Copy buttons, your profile
+details, and an "Answer a question" box for forms you fill yourself (Easy Apply, Naukri). JobPilot never
+logs in to, reads or automates LinkedIn.

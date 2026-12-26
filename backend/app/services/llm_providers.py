@@ -19,6 +19,7 @@ those tools are Gemini features. `build_model(..., tools=True)` therefore return
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -27,7 +28,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx
-from google.adk.models import BaseLlm, LlmRequest, LlmResponse
+from google.adk.models import BaseLlm, Gemini, LlmRequest, LlmResponse
 from google.adk.models._capabilities import LlmCapabilities
 from google.genai import types
 from pydantic import BaseModel
@@ -212,6 +213,29 @@ class OpenAICompatLlm(BaseLlm):
         )
 
 
+class TimedGemini(Gemini):
+    """Gemini with a deadline. Under heavy load Gemini sometimes accepts a request and never answers; a hang
+    carries no status code, so FallbackModel would wait forever instead of moving on. This turns it into a 504."""
+
+    timeout_s: float = 90.0
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        responses: list[LlmResponse] = []
+        try:
+            # Collected first, yielded after: a deadline must not stay armed while the caller holds a yield.
+            async with asyncio.timeout(self.timeout_s):
+                async for response in super().generate_content_async(llm_request, stream):
+                    responses.append(response)
+        except TimeoutError as exc:
+            raise ProviderUnavailable(f"gemini gave no answer within {self.timeout_s:.0f}s", 504) from exc
+        except httpx.TimeoutException as exc:
+            raise ProviderUnavailable(f"gemini timed out: {exc}", 504) from exc
+        for response in responses:
+            yield response
+
+
 def groq_llm(settings: Settings) -> OpenAICompatLlm | None:
     if settings.groq_api_key is None:
         return None
@@ -241,23 +265,29 @@ def fallback_llms(settings: Settings) -> list[OpenAICompatLlm]:
     return [m for m in (groq_llm(settings), ollama_llm(settings)) if m is not None]
 
 
-def build_model(gemini_model: str, settings: Settings | None = None, *, tools: bool = False) -> str | BaseLlm:
+def build_model(
+    gemini_model: str, settings: Settings | None = None, *, tools: bool = False, gemini_timeout_s: float | None = None
+) -> str | BaseLlm:
     """The model for an ADK agent: `gemini_model` first, then Groq, then Ollama (whichever are configured).
 
     With `tools=True` the agent relies on Gemini tools, so only Gemini is returned. Never raises: with no
     provider configured it returns the Gemini name and `run_agent` reports what to set.
+    `gemini_timeout_s` (default GEMINI_TIMEOUT_SECONDS): how long Gemini may take before a backup takes over.
     """
     s = settings or default_settings
     if tools:
         return gemini_model
-    chain: list[str | BaseLlm] = []
-    if s.gemini_configured:
-        chain.append(gemini_model)
-    chain.extend(fallback_llms(s))
-    if not chain:
-        return gemini_model
-    if len(chain) == 1:
-        return chain[0]
+    backups = fallback_llms(s)
+    if not s.gemini_configured:
+        if not backups:
+            return gemini_model
+        if len(backups) == 1:
+            return backups[0]
+        chain: list[str | BaseLlm] = list(backups)
+    elif not backups:
+        return gemini_model  # nothing to fall back to: the agent's own timeout applies
+    else:
+        chain = [TimedGemini(model=gemini_model, timeout_s=gemini_timeout_s or s.gemini_timeout_seconds), *backups]
     from google.adk.models import FallbackModel
 
     return FallbackModel(models=chain, retriable_status_codes=FALLBACK_STATUS_CODES)

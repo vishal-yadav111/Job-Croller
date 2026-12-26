@@ -59,4 +59,10 @@ celery_app.conf.beat_schedule = {
         "schedule": crontab(minute=30, hour=settings.research_hour, day_of_week=(settings.research_weekday + 1) % 7),
     },
     "sync-evidence-bank": {"task": "jobpilot.sync_evidence_bank", "schedule": crontab(minute=0, hour=3)},
+    "sync-job-alerts": {"task": "jobpilot.sync_job_alerts", "schedule": crontab(minute=40, hour="*/3")},
+    "weekly-criteria-refresh": {
+        "task": "jobpilot.refresh_search_criteria",
+        # Same weekday as the research report, an hour or more before it.
+        "schedule": crontab(minute=0, hour=settings.criteria_refresh_hour, day_of_week=(settings.research_weekday + 1) % 7),
+    },
 }

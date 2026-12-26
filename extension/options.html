@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>JobPilot Apply Assistant — Settings</title>
+  <style>
+    body { font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; max-width: 560px; margin: 32px auto; padding: 0 16px; color: #1f2328; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    p.muted, .hint { color: #59636e; font-size: 13px; margin: 2px 0 0; }
+    label { display: block; font-weight: 600; margin-top: 18px; }
+    input[type=text], input[type=password], select { width: 100%; box-sizing: border-box; padding: 8px 10px; margin-top: 6px; border: 1px solid #d0d7de; border-radius: 8px; font: inherit; }
+    .check { display: flex; gap: 8px; align-items: center; font-weight: 600; margin-top: 18px; }
+    button { margin-top: 22px; padding: 8px 16px; border: 0; border-radius: 8px; background: #0b5cff; color: #fff; font-weight: 600; cursor: pointer; }
+    #status { margin-left: 10px; font-size: 13px; }
+    .ok { color: #1a7f37; } .err { color: #a40e26; }
+    .box { margin-top: 28px; padding: 12px 14px; border: 1px solid #d0d7de; border-radius: 10px; background: #f6f8fa; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>JobPilot Apply Assistant</h1>
+  <p class="muted">Fills company application forms from your JobPilot profile. You review and click Submit.</p>
+
+  <label for="apiBase">JobPilot API URL</label>
+  <input id="apiBase" type="text" placeholder="http://localhost:8000" />
+
+  <label for="dashboardUrl">JobPilot dashboard URL</label>
+  <input id="dashboardUrl" type="text" placeholder="http://localhost:3000" />
+
+  <label for="token">API token</label>
+  <input id="token" type="password" placeholder="Leave empty if API_TOKEN is empty in .env" autocomplete="off" />
+  <p class="hint">Same value as API_TOKEN in your .env. Stored only in this browser profile.</p>
+
+  <label for="speed">Filling speed</label>
+  <select id="speed">
+    <option value="visible">Visible: type field by field so I can watch</option>
+    <option value="fast">Fast: fill instantly</option>
+  </select>
+
+  <div class="check"><input id="autoStart" type="checkbox" /><label for="autoStart" style="margin:0">Start filling automatically when I open a job from the JobPilot Apply page</label></div>
+
+  <button id="save">Save</button><span id="status"></span>
+
+  <div class="box">
+    <b>Works on:</b> Greenhouse, Lever, Ashby and Workable application pages.<br />
+    <b>Never:</b> clicks Submit, ticks consent boxes, answers salary / visa / notice-period / diversity questions, or runs on LinkedIn, Indeed or Naukri.
+  </div>
+  <script src="options.js"></script>
+</body>
+</html>

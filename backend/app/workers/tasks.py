@@ -55,17 +55,45 @@ class Locked(Exception):
     pass
 
 
+_RELEASE_LOCK_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+_local_locks: set[str] = set()
+
+
 @asynccontextmanager
 async def redis_lock(name: str, ttl_seconds: int) -> AsyncIterator[None]:
     key, token = f"{REDIS_PREFIX}:lock:{name}", uuid.uuid4().hex
-    redis = get_redis()
-    if not await redis.set(key, token, nx=True, ex=ttl_seconds):
+    use_redis = True
+    try:
+        redis = get_redis()
+        acquired = await redis.set(key, token, nx=True, ex=ttl_seconds)
+    except Exception:
+        use_redis = False
+        acquired = False
+    if not use_redis:
+        if name in _local_locks:
+            raise Locked(name)
+        _local_locks.add(name)
+        try:
+            yield
+        finally:
+            _local_locks.discard(name)
+        return
+    if not acquired:
         raise Locked(name)
     try:
         yield
     finally:
-        if await redis.get(key) == token:
-            await redis.delete(key)
+        try:
+            await redis.eval(_RELEASE_LOCK_LUA, 1, key, token)  # type: ignore[misc]
+        except Exception:
+            pass
 
 
 def gmail_ready() -> bool:
@@ -133,8 +161,14 @@ async def _start_pending() -> list[int]:
                 .with_for_update(of=Job, skip_locked=True)
             )
         ).all()
+        cutoff = datetime.now(timezone.utc) - timedelta(days=settings.max_job_age_days) if settings.max_job_age_days else None
         for job, company in rows:
-            passed, reason = deterministic_fit(brief_from(job, company), profile, settings)
+            # Freshness: the posting date, or when we first saw it if the source gives none.
+            seen_at = job.posted_at or job.created_at
+            if cutoff and seen_at and seen_at < cutoff:
+                passed, reason = False, f"posting older than {settings.max_job_age_days} days"
+            else:
+                passed, reason = deterministic_fit(brief_from(job, company), profile, settings)
             if not passed:
                 # Free rejection: no graph thread, no model call, no budget used.
                 job.deterministic_pass, job.deterministic_reject_reason = False, reason
@@ -369,6 +403,55 @@ def run_market_research(triggered_by: str = "schedule") -> list[int]:
         return ids
 
     return run_async(body)
+
+
+@celery_app.task(name="jobpilot.refresh_search_criteria")
+def refresh_search_criteria() -> dict[str, Any]:
+    """Weekly: re-compute experience, the experience band and the other search criteria."""
+    from app.services.criteria import refresh_criteria
+
+    async def body() -> dict[str, Any]:
+        snapshot = await refresh_criteria(get_redis())
+        await publish_event(
+            "criteria_updated",
+            experience_years=snapshot["experience_years"],
+            max_required_years=snapshot["max_required_years"],
+            changes=snapshot["changes"],
+        )
+        if snapshot["changes"]:
+            log.info("Search criteria changed: %s", "; ".join(snapshot["changes"]))
+        return snapshot
+
+    return run_async(body)
+
+
+@celery_app.task(name="jobpilot.sync_job_alerts")
+def sync_job_alerts() -> dict[str, Any]:
+    """Every few hours: job-alert emails in your inbox (LinkedIn, Naukri, Wellfound ...) -> jobs. Read-only."""
+    import json
+
+    from app.services.gmail_service import GmailNotAuthorized
+    from app.services.job_alerts import LAST_RUN_KEY, sync_job_alerts as sync
+
+    async def body() -> dict[str, Any]:
+        redis = get_redis()
+        try:
+            stats = await sync(redis=redis)
+        except GmailNotAuthorized as exc:
+            stats = {"skipped": f"Gmail is not connected yet ({exc})", "ran_at": datetime.now(timezone.utc).isoformat()}
+        try:
+            await redis.set(LAST_RUN_KEY, json.dumps(stats, default=str), ex=60 * 60 * 24 * 30)
+        except Exception:
+            log.debug("could not store the alert sync summary", exc_info=True)
+        if stats.get("new_jobs"):
+            log.info("Job alerts: %s new jobs from %s emails", stats["new_jobs"], stats["emails"])
+        await publish_event("hunt_alerts_synced", new_jobs=stats.get("new_jobs", 0), emails=stats.get("emails", 0))
+        return stats
+
+    stats = run_async(body)
+    if stats.get("new_jobs"):
+        start_pending_pipelines.delay()
+    return {k: v for k, v in stats.items() if k != "new_job_ids"}
 
 
 @celery_app.task(name="jobpilot.sync_evidence_bank")

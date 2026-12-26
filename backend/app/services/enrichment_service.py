@@ -26,6 +26,8 @@ import dns.exception
 import dns.resolver
 import httpx
 
+from pydantic import ValidationError
+
 from app.core.config import Settings, settings as default_settings
 from app.models.entities import ContactSource, ContactType, VerificationStatus
 from app.models.schemas import ContactCandidate, EnrichmentResult, ProviderError
@@ -151,8 +153,8 @@ def contacts_from_text(text: str, domain: str | None, company_name: str = "") ->
             continue
         generic = bool(GENERIC_INBOX_LOCAL.match(local))
         names = _FIRST_LAST.match(local)
-        out.append(
-            ContactCandidate(
+        try:
+            candidate = ContactCandidate(
                 email=raw,
                 first_name=names.group(1).capitalize() if names and not generic else None,
                 full_name=f"{names.group(1).capitalize()} {names.group(2).capitalize()}" if names and not generic else None,
@@ -161,7 +163,9 @@ def contacts_from_text(text: str, domain: str | None, company_name: str = "") ->
                 verification_status=VerificationStatus.UNVERIFIED,
                 source_confidence=0.6 if not generic else 0.4,
             )
-        )
+        except ValidationError:
+            continue
+        out.append(candidate)
     # A named person in the posting beats a careers@ inbox.
     return sorted(out, key=lambda c: c.contact_type == ContactType.GENERIC_INBOX)
 

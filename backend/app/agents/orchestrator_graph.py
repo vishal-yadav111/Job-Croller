@@ -68,6 +68,7 @@ from app.models.entities import (
 )
 from app.models.schemas import CandidateProfile, EmailDraft, JDProblems, JobBrief, QAReport, SelectedProject
 from app.services.ats_connectors import extract_tech_stack, is_target_role
+from app.services.criteria import remote_region_restriction
 from app.services.enrichment_service import contacts_from_text
 from app.services.pipeline_store import PipelineStore, qa_rows
 
@@ -114,7 +115,7 @@ class JobPilotState(TypedDict, total=False):
 # Step 1 of the Tech-Fit Gate: deterministic filter (no tokens spent)
 # --------------------------------------------------------------------------------------------------
 
-UNRELATED_CORE_STACKS = {"Java", "Spring", "C#", "Golang", "Rust"}
+UNRELATED_CORE_STACKS = {"Java", "Spring", "C#", ".NET", "Golang", "Rust", "PHP", "Ruby", "Angular", "Vue"}
 INDIA_LOCATION_TOKENS = (
     "india", "delhi", "noida", "gurgaon", "faridabad", "ghaziabad", "bangalore", "mumbai", "pune", "hyderabad",
     "chennai", "kolkata", "ahmedabad", "jaipur", "chandigarh", "kochi", "indore", "trivandrum", "coimbatore",
@@ -123,10 +124,14 @@ INDIA_LOCATION_TOKENS = (
 
 def deterministic_fit(job: JobBrief, profile: CandidateProfile, settings: Settings) -> tuple[bool, str | None]:
     """Cheap, explainable rejections. Anything ambiguous passes through to Jev."""
-    if not is_target_role(job.title):
+    if not is_target_role(job.title, exclude_senior=settings.exclude_senior_titles):
+        from app.services.ats_connectors import SENIOR_TITLE
+
+        if settings.exclude_senior_titles and SENIOR_TITLE.search(job.title):
+            return False, f"senior/lead title '{job.title}' is excluded (your limit: {settings.required_years_limit} yrs)"
         return False, f"title '{job.title}' is not a target role"
 
-    limit = settings.max_required_years
+    limit = settings.required_years_limit  # your experience + EXPERIENCE_STRETCH_YEARS
     if job.min_years_required is not None:
         if not job.years_preferred_only and job.min_years_required > limit:
             return False, f"requires {job.min_years_required}+ years (limit {limit})"
@@ -138,6 +143,12 @@ def deterministic_fit(job: JobBrief, profile: CandidateProfile, settings: Settin
     unrelated = job_stack & UNRELATED_CORE_STACKS
     if unrelated and not (job_stack & candidate_stack):
         return False, f"core stack {sorted(unrelated)} with no overlap with the candidate's stack"
+
+    # Remote, or work mode not stated (remote boards often omit it): the location must be open to India.
+    if job.remote_type in (RemoteType.REMOTE, RemoteType.UNKNOWN):
+        region = remote_region_restriction(job.location, job.title)
+        if region:
+            return False, f"limited to candidates in {region} (not open to India)"
 
     location = (job.normalized_location or "unknown").lower()
     if job.remote_type is not RemoteType.REMOTE and location not in ("", "unknown"):
@@ -397,12 +408,14 @@ def build_graph(deps: GraphDeps) -> StateGraph:
     async def outreach_writer(state: JobPilotState) -> dict[str, Any]:
         last = state.get("qa_audit")
         retry = bool(last) and state.get("qa_decision") == "retry"
+        job_brief = brief(state)
         request = deps.writer.build_request(
-            job=brief(state),
+            job=job_brief,
             contact=state["contact"] or {},
             projects=[SelectedProject.model_validate(p) for p in state["selected_projects"]],
             profile=deps.profile_loader(),
             jd_problems=JDProblems.model_validate(state["jd_problems"]) if state.get("jd_problems") else None,
+            outreach_mode=job_brief.outreach_mode,
             critique=QAReport.model_validate(last).critique_text() if retry else None,
             previous_draft=EmailDraft.model_validate(state["email_draft"]) if retry else None,
         )
@@ -561,6 +574,8 @@ def build_graph(deps: GraphDeps) -> StateGraph:
 
     async def schedule_followups(state: JobPilotState) -> dict[str, Any]:
         delivery = state.get("delivery") or {}
+        if not delivery.get("sent_at") or not state.get("thread_id"):
+            return await status(state, "sent")
         sent_at = datetime.fromisoformat(delivery["sent_at"])
         due = await store.schedule_next_followup(state["thread_id"], SequenceStep.INITIAL, sent_at)
         if due is None:  # a reply landed before we got here: the kill-switch already ended the sequence

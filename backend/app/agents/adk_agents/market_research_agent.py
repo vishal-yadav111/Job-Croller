@@ -277,7 +277,7 @@ def build_market_research_agent(settings: Settings | None = None) -> SequentialA
     synthesizer = LlmAgent(
         name="research_synthesizer",
         description="Synthesises research and platform metrics into a structured weekly report.",
-        model=build_model(s.gemini_pro_model, s),
+        model=build_model(s.gemini_pro_model, s, gemini_timeout_s=max(300.0, s.gemini_timeout_seconds)),  # long report
         instruction=_synth_instruction,
         output_schema=ResearchSynthesis,
         output_key=OUTPUT_KEY,

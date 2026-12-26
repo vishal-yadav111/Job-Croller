@@ -179,6 +179,14 @@ function Email({ o }: { o: OutreachRow }) {
   );
 }
 
+function safeHostname(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "the application form";
+  }
+}
+
 function AutofillView({ jobId }: { jobId: number }) {
   const { data, error, loading, reload } = useApi<Autofill>(`/api/extension/autofill/${jobId}`);
   if (error) return <ErrorState error={error} onRetry={reload} />;
@@ -187,8 +195,13 @@ function AutofillView({ jobId }: { jobId: number }) {
   return (
     <div className="stack">
       <Banner tone="info" title="Autofill only. You submit.">
-        The Chrome extension fills these values into the application form at {new URL(data.job.apply_url).hostname}. It never clicks submit. You can also copy values from here.
+        The Chrome extension fills these values into the application form at {safeHostname(data.job.apply_url)}. It never clicks submit. You can also copy values from here.
       </Banner>
+      {data.dm_message && (
+        <Card title="Short referral DM" actions={<CopyButton text={data.dm_message} label="DM" />}>
+          <div className="pre small">{data.dm_message}</div>
+        </Card>
+      )}
       <div className="grid-2">
         <Card title="Form fields">
           <dl className="kv small">
@@ -231,7 +244,7 @@ export default function JobDetailPage() {
   if (loading && !job) return <Loading rows={6} height={28} />;
   if (!job) return null;
 
-  const fit = job.fit_rationale;
+  const fit = job.fit_rationale?.jev_fit ?? null;
 
   return (
     <>

@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { CriteriaCard } from "@/components/CriteriaCard";
+import { JobAlertsCard } from "@/components/JobAlertsCard";
 import { Icon } from "@/components/Icon";
 import { useToast } from "@/components/Toast";
 import { Badge, Banner, Card, PageHead } from "@/components/ui";
@@ -103,13 +105,18 @@ export default function SettingsPage() {
         </Card>
 
         <div className="span-2">
+          <CriteriaCard />
+          <JobAlertsCard />
+        </div>
+
+        <div className="span-2">
           <Card title="Where things are configured">
             <div className="table-wrap">
               <table className="table">
                 <tbody>
                   <tr><td className="strong">Your profile & projects</td><td className="small muted">data/candidate_profile.json (identity block, evidence bank, banned phrases)</td></tr>
-                  <tr><td className="strong">Keys, limits, send window</td><td className="small muted">.env (GOOGLE_API_KEY, DAILY_SEND_CAP, SEND_WINDOW_*, DRY_RUN_MODE). Restart the backend after changes.</td></tr>
-                  <tr><td className="strong">Job sources</td><td className="small muted">.env GREENHOUSE_BOARDS / LEVER_BOARDS / ASHBY_BOARDS / WORKABLE_BOARDS / RSS_FEEDS. Use Research → Board discovery to find them.</td></tr>
+                  <tr><td className="strong">Keys, limits, send window</td><td className="small muted">.env (GOOGLE_API_KEY, DAILY_SEND_CAP, SEND_WINDOW_*, DRY_RUN_MODE; search criteria: CAREER_START_DATE, EXPERIENCE_STRETCH_YEARS, MAX_JOB_AGE_DAYS). Restart the backend after changes.</td></tr>
+                  <tr><td className="strong">Job sources</td><td className="small muted">.env GREENHOUSE_BOARDS / LEVER_BOARDS / ASHBY_BOARDS / WORKABLE_BOARDS / RSS_FEEDS, REMOTIVE_CATEGORIES, HN_WHOS_HIRING, ADZUNA_APP_ID / ADZUNA_APP_KEY, SERPAPI_API_KEY. Use Research → Board discovery to find company boards.</td></tr>
                   <tr><td className="strong">Gmail</td><td className="small muted">secrets/credentials.json + token.json (OAuth). See README.</td></tr>
                 </tbody>
               </table>

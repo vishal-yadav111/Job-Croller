@@ -101,19 +101,23 @@ async def apply_followup_decision(
 
     if outreach.dry_run or settings.dry_run_mode:
         draft_id = None
+        draft_error: str | None = None
         if gmail is not None:
             from app.services.gmail_service import OutgoingEmail
 
-            created = await gmail.create_draft(
-                OutgoingEmail(
-                    to=payload["contact"]["email"], subject=subject, body_text=body, outreach_id=outreach_id,
-                    to_name=payload["contact"].get("full_name"), gmail_thread_id=outreach.gmail_thread_id,
-                ),
-                sender_name=sender_name,
-            )
-            draft_id = created.draft_id
+            try:
+                created = await gmail.create_draft(
+                    OutgoingEmail(
+                        to=payload["contact"]["email"], subject=subject, body_text=body, outreach_id=outreach_id,
+                        to_name=payload["contact"].get("full_name"), gmail_thread_id=outreach.gmail_thread_id,
+                    ),
+                    sender_name=sender_name,
+                )
+                draft_id = created.draft_id
+            except Exception as exc:
+                draft_error = f"gmail draft failed: {type(exc).__name__}: {exc}"
         await store.mark_dry_run_drafted(outreach_id, draft_id, None)
-        result = {"status": "dry_run_drafted", "gmail_draft_id": draft_id}
+        result = {"status": "dry_run_drafted", "gmail_draft_id": draft_id, **({"warning": draft_error} if draft_error else {})}
     else:
         when = guard.schedule_time(datetime.now(timezone.utc))
         await store.schedule_delivery(outreach_id, when)

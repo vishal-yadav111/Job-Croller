@@ -14,7 +14,7 @@ const STATUSES: PipelineStatus[] = ["discovered", "awaiting_approval", "drafted"
 const PAGE = 50;
 
 function AddJob({ onClose, onCreated }: { onClose: () => void; onCreated: (id: number) => void }) {
-  const [f, setF] = useState({ company_name: "", company_domain: "", title: "", source_url: "", apply_url: "", location: "", remote_type: "unknown", jd_text: "", start_pipeline: true });
+  const [f, setF] = useState({ company_name: "", company_domain: "", title: "", source_url: "", apply_url: "", location: "", remote_type: "unknown", outreach_mode: "referral", jd_text: "", start_pipeline: true });
   const { busy, run } = useAction();
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
   const valid = f.company_name && f.title.length > 1 && /^https?:\/\//.test(f.source_url) && f.jd_text.length >= 50;
@@ -57,6 +57,13 @@ function AddJob({ onClose, onCreated }: { onClose: () => void; onCreated: (id: n
           <span>Work mode</span>
           <select className="select" value={f.remote_type} onChange={set("remote_type")}>
             {["unknown", "remote", "hybrid", "onsite"].map((r) => <option key={r} value={r}>{humanize(r)}</option>)}
+          </select>
+        </label>
+        <label className="field">
+          <span>Outreach goal</span>
+          <select className="select" value={f.outreach_mode} onChange={set("outreach_mode")}>
+            <option value="referral">Referral email / DM</option>
+            <option value="direct">Direct hiring email</option>
           </select>
         </label>
       </div>

@@ -48,6 +48,8 @@ class HuntResult:
     already_known: int = 0
     fetched_total: int = 0
     filtered_out: int = 0
+    too_old: int = 0
+    skipped_sources: list[str] = field(default_factory=list)
     errors: list[dict[str, str]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -57,6 +59,8 @@ class HuntResult:
             "already_known": self.already_known,
             "fetched_total": self.fetched_total,
             "filtered_out": self.filtered_out,
+            "too_old": self.too_old,
+            "skipped_sources": self.skipped_sources,
             "errors": self.errors,
         }
 
@@ -148,6 +152,8 @@ async def run_hunt(settings: Settings | None = None, *, report: FetchReport | No
         already_known=known,
         fetched_total=report.fetched_total,
         filtered_out=report.filtered_out,
+        too_old=report.too_old,
+        skipped_sources=report.skipped_sources,
         errors=[e.model_dump(mode="json") for e in report.errors],
     )
     log.info("Hunt finished: %s", {k: v for k, v in result.as_dict().items() if k != "new_job_ids"})

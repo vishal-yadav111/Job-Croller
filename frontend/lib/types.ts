@@ -65,6 +65,7 @@ export interface JobRow {
   posted_at: string | null;
   created_at: string | null;
   has_pipeline: boolean;
+  outreach_mode?: "direct" | "referral";
 }
 
 export interface QAAuditRow {
@@ -108,10 +109,19 @@ export interface JevDecisionRow {
   latency_ms: number;
 }
 
+export interface JobRationale {
+  jev_fit?: FitDecision | null;
+  years_evidence?: string | null;
+  years_preferred_only?: boolean;
+  outreach_mode?: "direct" | "referral";
+  applied_manually?: boolean;
+  applied_at?: string | null;
+}
+
 export interface JobDetail extends JobRow {
   jd_text: string;
   min_years_required: number | null;
-  fit_rationale: FitDecision | null;
+  fit_rationale: JobRationale | null;
   outreach: OutreachRow[];
   approvals: Approval[];
   decisions: JevDecisionRow[];
@@ -335,6 +345,9 @@ export interface Autofill {
     why_this_role: string;
     relevant_projects: { name: string; summary: string; claims: string[] }[];
   };
+  outreach_mode?: "direct" | "referral";
+  dm_message?: string;
+  referral_email?: { subject: string; body: string; status: string } | null;
   policy: { auto_submit: false; note: string };
 }
 
@@ -351,4 +364,115 @@ export interface LiveEvent {
   type: string;
   at: string;
   [key: string]: unknown;
+}
+
+export interface SearchCriteria {
+  experience_years: number;
+  experience_source: string;
+  career_start_date: string | null;
+  stretch_years: number;
+  max_required_years: number;
+  max_job_age_days: number;
+  exclude_senior_titles: boolean;
+  role_families: Record<string, string[]>;
+  stack_domains: Record<string, string[]>;
+  excluded: string[];
+  locations: string;
+  sources: string[];
+  updated_at: string | null;
+  changes: string[];
+  previous_updated_at: string | null;
+}
+
+// --- Assisted applications (Apply page + Chrome extension) ---------------------------------------
+export type ApplicationStatus = "ready" | "opened" | "filled" | "submitted" | "skipped";
+
+export interface FitVerdict {
+  label: string;
+  tone: "good" | "info" | "warn" | "bad" | "neutral";
+  tier: string | null;
+  probability: number | null;
+  reason: string | null;
+  worth_applying: boolean;
+}
+
+export interface ApplicationRow {
+  job_id: number;
+  title: string;
+  company: string;
+  location: string | null;
+  remote_type: string | null;
+  source: string;
+  tech_stack: string[];
+  posted_at: string | null;
+  fit: FitVerdict;
+  open_url: string;
+  can_autofill: boolean;
+  ats: string | null;
+  application: {
+    status: ApplicationStatus;
+    opened_at: string | null;
+    filled_at: string | null;
+    submitted_at: string | null;
+    left_for_user: string[];
+    skipped_reason: string | null;
+  } | null;
+}
+
+export interface ApplicationList {
+  items: ApplicationRow[];
+  counts: Partial<Record<ApplicationStatus, number>>;
+  supported_sites: string[];
+  resume_available: boolean;
+}
+
+// --- LinkedIn outreach assistant (drafts + reminders; you send) ----------------------------------
+export type LinkedInStatus = "suggested" | "note_sent" | "connected" | "messaged" | "replied" | "skipped";
+
+export interface LinkedInTask {
+  id: number;
+  job: { id: number; title: string; company: string; location: string | null };
+  target_role: string;
+  why: string | null;
+  search_url: string;
+  person_name: string | null;
+  profile_url: string | null;
+  connection_note: string;
+  message_after_accept: string;
+  followup_message: string;
+  status: LinkedInStatus;
+  note_sent_at: string | null;
+  messaged_at: string | null;
+  followup_sent_at: string | null;
+  replied_at: string | null;
+  remind_at: string | null;
+  due: boolean;
+  next: { action: string; copy: "connection_note" | "message_after_accept" | "followup_message" | null };
+  note_max_chars: number;
+  model_version: string | null;
+}
+
+export interface LinkedInTaskList {
+  items: LinkedInTask[];
+  stats: { notes_sent_7d: number; notes_sent_30d: number; replies: number; by_status: Partial<Record<LinkedInStatus, number>> };
+  note_max_chars: number;
+}
+
+// --- Job-alert emails ------------------------------------------------------------------------------
+export interface AlertsStatus {
+  enabled: boolean;
+  gmail_connected: boolean;
+  senders: string[];
+  query: string;
+  last_run: {
+    emails?: number;
+    jobs_found?: number;
+    new_jobs?: number;
+    already_known?: number;
+    not_target_role?: number;
+    too_old?: number;
+    by_site?: Record<string, number>;
+    skipped?: string;
+    ran_at?: string;
+  } | null;
 }

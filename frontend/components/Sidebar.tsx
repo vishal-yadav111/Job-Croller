@@ -14,6 +14,8 @@ const NAV = [
   { href: "/queue", label: "Approval queue", icon: "inbox", badge: true },
   { section: "Pipeline" },
   { href: "/jobs", label: "Jobs", icon: "briefcase" },
+  { href: "/apply", label: "Apply", icon: "wand" },
+  { href: "/linkedin", label: "LinkedIn outreach", icon: "user" },
   { href: "/outbound", label: "Outbound", icon: "send" },
   { href: "/threads", label: "Threads & replies", icon: "mail" },
   { section: "Insights" },

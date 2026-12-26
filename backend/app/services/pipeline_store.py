@@ -96,6 +96,7 @@ def brief_from(job: Job, company: Company) -> JobBrief:
         jd_text=job.jd_text,
         source_url=job.source_url,
         apply_url=job.apply_url,
+        outreach_mode="referral" if rationale.get("outreach_mode") == "referral" else "direct",
     )
 
 

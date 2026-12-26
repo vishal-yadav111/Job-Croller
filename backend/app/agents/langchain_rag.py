@@ -53,12 +53,16 @@ def load_profile(path: Path | None = None, settings: Settings | None = None) -> 
     """Load and validate candidate_profile.json, re-reading it when the file changes."""
     s = settings or default_settings
     path = (path or s.candidate_profile_path).resolve()
-    mtime = path.stat().st_mtime
+    # The cache key includes the computed experience, so a new year is picked up without a file change.
+    stamp = (path.stat().st_mtime, s.experience_years if s.career_start_date else None)
     cached = _profile_cache.get(path)
-    if cached and cached[0] == mtime:
+    if cached and cached[0] == stamp:
         return cached[1]
     profile = CandidateProfile.model_validate(json.loads(path.read_text(encoding="utf-8")))
-    _profile_cache[path] = (mtime, profile)
+    if s.career_start_date is not None:
+        # CAREER_START_DATE is the source of truth: emails and fit checks use the up-to-date number.
+        profile = profile.model_copy(update={"years_experience": s.experience_years})
+    _profile_cache[path] = (stamp, profile)
     return profile
 
 
