@@ -88,6 +88,13 @@ def get_redis(settings: Settings | None = None) -> Redis:
     return client
 
 
+async def close_redis() -> None:
+    """Close the current event loop's client (Celery tasks end their loop after each run)."""
+    entry = _redis_clients.pop(id(asyncio.get_running_loop()), None)
+    if entry is not None:
+        await entry[1].aclose()
+
+
 # Reserve one slot: returns the new count, or -1 if the cap would be exceeded (count unchanged).
 _RESERVE_LUA = """
 redis.call('SET', KEYS[1], ARGV[3], 'NX', 'EX', ARGV[2])

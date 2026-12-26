@@ -16,6 +16,7 @@ from google.adk.agents.readonly_context import ReadonlyContext
 
 from app.agents.adk_agents._runtime import AgentRun, gen_config, run_agent
 from app.core.config import Settings, settings as default_settings
+from app.services.llm_providers import build_model
 from app.models.entities import SequenceStep
 from app.models.schemas import (
     CandidateProfile,
@@ -101,7 +102,7 @@ def build_outreach_writer_agent(settings: Settings | None = None) -> LlmAgent:
     return LlmAgent(
         name="outreach_writer",
         description="Drafts concise engineer-to-engineer cold emails grounded in the evidence bank.",
-        model=s.gemini_fast_model,
+        model=build_model(s.gemini_fast_model, s),
         instruction=_instruction,
         output_schema=EmailDraft,
         output_key=OUTPUT_KEY,

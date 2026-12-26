@@ -401,6 +401,18 @@ class GmailService:
                 inbound.append(email)
         return delta.new_history_id, inbound
 
+    async def list_thread_messages(self, gmail_thread_id: str) -> list[tuple[str, tuple[str, ...]]]:
+        """(message id, label ids) for every message in a thread. Used to rescan after historyId expiry."""
+        try:
+            thread = await self._run(
+                lambda u: u.threads().get(userId="me", id=gmail_thread_id, format="minimal").execute()
+            )
+        except HttpError as exc:
+            if exc.resp.status == 404:
+                return []
+            raise
+        return [(m["id"], tuple(m.get("labelIds", []))) for m in thread.get("messages", [])]
+
     # --- Pub/Sub push --------------------------------------------------------------------------------
 
     def verify_push(self, authorization_header: str | None) -> dict[str, Any]:

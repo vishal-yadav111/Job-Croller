@@ -130,6 +130,42 @@ def is_contactable(email: str, domain: str) -> bool:
     return email_domain == domain or email_domain.endswith("." + domain)
 
 
+_EMAIL_IN_TEXT = re.compile(r"(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w-])")
+_FIRST_LAST = re.compile(r"^([a-z]{2,})[._]([a-z]{2,})$")
+
+
+def contacts_from_text(text: str, domain: str | None, company_name: str = "") -> list[ContactCandidate]:
+    """Emails the company itself published in the job posting (free, no API call).
+
+    Kept only if they are contactable at the company's own domain (never noreply@, support@, webmail or a
+    third-party agency). Without a known domain, the email domain must contain the company's name.
+    """
+    slug = re.sub(r"[^a-z0-9]", "", company_name.lower())
+    out: list[ContactCandidate] = []
+    for raw in dict.fromkeys(m.group(0).rstrip(".").lower() for m in _EMAIL_IN_TEXT.finditer(text or "")):
+        local, _, email_domain = raw.partition("@")
+        if domain:
+            if not is_contactable(raw, normalize_domain(domain)):
+                continue
+        elif NEVER_CONTACT_LOCAL.match(local) or not slug or slug not in email_domain.replace("-", "").replace(".", ""):
+            continue
+        generic = bool(GENERIC_INBOX_LOCAL.match(local))
+        names = _FIRST_LAST.match(local)
+        out.append(
+            ContactCandidate(
+                email=raw,
+                first_name=names.group(1).capitalize() if names and not generic else None,
+                full_name=f"{names.group(1).capitalize()} {names.group(2).capitalize()}" if names and not generic else None,
+                contact_type=ContactType.GENERIC_INBOX if generic else ContactType.RECRUITER,
+                source=ContactSource.ATS_LISTING,
+                verification_status=VerificationStatus.UNVERIFIED,
+                source_confidence=0.6 if not generic else 0.4,
+            )
+        )
+    # A named person in the posting beats a careers@ inbox.
+    return sorted(out, key=lambda c: c.contact_type == ContactType.GENERIC_INBOX)
+
+
 def rank_candidates(candidates: list[ContactCandidate], employee_count: int | None) -> list[ContactCandidate]:
     priority = _PRIORITY_SMALL if employee_count is not None and employee_count <= 50 else _PRIORITY_LARGE
     ranked = [

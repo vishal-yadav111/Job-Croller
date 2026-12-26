@@ -20,6 +20,10 @@ MAX_EMAILS_PER_THREAD = 1 + len(FOLLOWUP_SCHEDULE_DAYS)
 
 CsvList = Annotated[list[str], NoDecode]
 
+# Repo root (backend/app/core/config.py -> parents[3]). .env and relative paths resolve from here, so every
+# process (API, workers, scripts) finds the same files whatever folder it was started from.
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
 
 def _split_csv(value: object) -> object:
     if isinstance(value, str):
@@ -27,12 +31,39 @@ def _split_csv(value: object) -> object:
     return value
 
 
+def _rewrite_query(url: str, rename: dict[str, str], drop: set[str]) -> str:
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    parts = urlsplit(url)
+    query = [(rename.get(k, k), v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in drop]
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def _to_asyncpg_url(url: str) -> str:
+    """postgres:// | postgresql:// | postgresql+psycopg:// -> postgresql+asyncpg://, sslmode -> ssl."""
+    scheme, sep, rest = url.strip().partition("://")
+    if not sep or scheme.split("+")[0] not in ("postgres", "postgresql"):
+        return url
+    # asyncpg takes `ssl=require` and has no channel_binding option (Neon adds both to its URLs).
+    return _rewrite_query(f"postgresql+asyncpg://{rest}", {"sslmode": "ssl"}, {"channel_binding"})
+
+
+def _to_psycopg_url(url: str) -> str:
+    """Plain postgresql:// for psycopg 3 (LangGraph checkpointer), with `ssl` back to `sslmode`."""
+    scheme, sep, rest = url.strip().partition("://")
+    if not sep or scheme.split("+")[0] not in ("postgres", "postgresql"):
+        return url
+    return _rewrite_query(f"postgresql://{rest}", {"ssl": "sslmode"}, set())
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=(".env", "../.env"),
+        env_file=(PROJECT_ROOT / ".env", ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        # `KEY=` (blank, as in a freshly copied .env.example) means "not set", not an empty secret.
+        env_ignore_empty=True,
     )
 
     # --- Runtime ---------------------------------------------------------------
@@ -42,27 +73,56 @@ class Settings(BaseSettings):
     dry_run_mode: bool = True
     timezone: str = "Asia/Kolkata"
     cors_origins: CsvList = Field(default_factory=lambda: ["http://localhost:3000"])
+    # Bearer token for the REST API, WebSocket and Chrome extension. Required in production (the API can
+    # approve emails). In development, unset = no auth (the API only listens on 127.0.0.1).
+    api_token: SecretStr | None = None
 
     # --- Storage / queue -------------------------------------------------------
+    # Paste any Postgres URL (e.g. Neon's "postgresql://...?sslmode=require"); it is normalised to the asyncpg
+    # driver, and the psycopg URL for LangGraph's checkpointer is derived from it unless set explicitly.
     database_url: str = "postgresql+asyncpg://jobpilot:jobpilot@localhost:5432/jobpilot"
-    checkpoint_database_url: str = "postgresql://jobpilot:jobpilot@localhost:5432/jobpilot"
-    db_pool_size: int = Field(default=10, ge=1, le=100)
-    db_max_overflow: int = Field(default=10, ge=0, le=100)
+    # Written by `neon init` next to the pooled DATABASE_URL. Used instead of a pooled Neon URL (see below).
+    database_url_unpooled: str | None = None
+    checkpoint_database_url: str | None = None
+    db_pool_size: int = Field(default=5, ge=1, le=100)  # per process; free Postgres plans cap connections
+    db_max_overflow: int = Field(default=5, ge=0, le=100)
     db_echo: bool = False
+    # One Redis URL is enough: Celery reuses it (free Redis plans offer a single database).
     redis_url: str = "redis://localhost:6379/0"
-    celery_broker_url: str = "redis://localhost:6379/1"
-    celery_result_backend: str = "redis://localhost:6379/2"
+    celery_broker_url: str | None = None
+    celery_result_backend: str | None = None
 
     # --- Gemini (ADK + LangChain) ---------------------------------------------
     google_api_key: SecretStr | None = None
     google_genai_use_vertexai: bool = False
-    gemini_fast_model: str = "gemini-2.5-flash"
-    gemini_pro_model: str = "gemini-2.5-pro"
+    # gemini-2.5-* were shut down on 2026-12-01. gemini-3.8-flash is the current stable model on the free tier.
+    # No Pro model is free: the "pro" slot (weekly research synthesis) defaults to flash too. On a paid key,
+    # set GEMINI_PRO_MODEL to a Pro/Gemini 4 model.
+    gemini_fast_model: str = "gemini-3.8-flash"
+    gemini_pro_model: str = "gemini-3.8-flash"
+
+    # --- LLM fallbacks: Gemini -> Groq -> local Ollama ---------------------------
+    # Each provider is used only when configured. A provider that fails (quota, outage, retired model,
+    # bad key) hands the same request to the next one; which provider answered is logged per call.
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "openai/gpt-oss-120b"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_timeout_seconds: float = Field(default=90.0, gt=0, le=600)
+    ollama_model: str | None = None  # e.g. qwen3:8b after `ollama pull qwen3:8b`; empty = no local model
+    ollama_base_url: str = "http://localhost:11434/v1"
+    ollama_timeout_seconds: float = Field(default=300.0, gt=0, le=1800)  # CPU inference is slow
     gemini_embedding_model: str = "gemini-embedding-001"
     # 768 keeps pgvector HNSW indexes possible (limit 2000 dims) and is supported by Gemini embeddings.
     embedding_dim: int = Field(default=768, ge=64, le=2000)
 
-    # --- TypeSafe Jev ----------------------------------------------------------
+    # --- Decision layer (TypeSafe Jev, or the free LLM judge) ------------------
+    # auto: TypeSafe Jev when TYPESAFE_API_KEY is set, otherwise the LLM judge (Gemini -> Groq -> Ollama).
+    # "gemini" is still accepted as an older name for "llm".
+    jev_backend: Literal["auto", "typesafe", "llm", "gemini"] = "auto"
+    # The LLM judge reports self-assessed probabilities, which are less calibrated than Jev's, so it uses
+    # a stricter escalation threshold: more borderline decisions come to you.
+    judge_model: str | None = None  # Gemini model for the judge; defaults to GEMINI_FAST_MODEL
+    judge_confidence_threshold: float = Field(default=0.80, ge=0.5, le=0.99)
     typesafe_api_key: SecretStr | None = None
     jev_model: str = "jev-latest"
     jev_confidence_threshold: float = Field(default=0.70, ge=0.5, le=0.99)
@@ -73,6 +133,23 @@ class Settings(BaseSettings):
     qa_max_retries: int = Field(default=2, ge=0, le=5)
     email_min_words: int = Field(default=80, ge=30)
     email_max_words: int = Field(default=120, le=200)
+
+    # --- Free-tier switches ----------------------------------------------------
+    # rules: extract JD problems with regex (no Gemini call); llm: Gemini structured extraction.
+    jd_extraction_mode: Literal["rules", "llm"] = "rules"
+    # Google Search grounding is not on the Gemini free tier. Off: research uses the platform's own postings.
+    research_web_search: bool = False
+    # Paid contact lookups (Hunter/Apollo) run only for these fit tiers, to stretch free credits.
+    enrichment_tiers: CsvList = Field(default_factory=lambda: ["TIER_1_MUST_APPLY"])
+
+    # --- Scheduling & throughput (keeps Gemini free-tier usage bounded) -------
+    hunt_interval_hours: int = Field(default=6, ge=1, le=24)
+    # Jobs that pass the free deterministic filter and get a full pipeline run (Gemini calls), per day.
+    max_pipelines_per_day: int = Field(default=20, ge=1, le=500)
+    pipeline_batch_size: int = Field(default=5, ge=1, le=50)  # started per scheduler tick (every 20 min)
+    pipeline_jobs_per_hour: int = Field(default=10, ge=1, le=600)  # Celery rate limit per worker
+    research_weekday: int = Field(default=0, ge=0, le=6)  # 0 = Monday
+    research_hour: int = Field(default=8, ge=0, le=23)
 
     # --- Deterministic tech-fit filter ----------------------------------------
     candidate_years_experience: int = Field(default=2, ge=0, le=40)
@@ -102,6 +179,10 @@ class Settings(BaseSettings):
     )
     # Gmail watches expire after 7 days; renew well before.
     gmail_watch_renew_days: int = Field(default=6, ge=1, le=6)
+    # poll: check users.history.list every GMAIL_POLL_INTERVAL_SECONDS (free; no Pub/Sub, no public URL).
+    # push: users.watch + Pub/Sub push to /webhooks/gmail (needs a GCP billing account and a public HTTPS URL).
+    reply_detection_mode: Literal["poll", "push"] = "poll"
+    gmail_poll_interval_seconds: int = Field(default=120, ge=30, le=900)
 
     # --- Discovery & enrichment -----------------------------------------------
     greenhouse_boards: CsvList = Field(default_factory=list)
@@ -125,11 +206,42 @@ class Settings(BaseSettings):
         "ashby_boards",
         "workable_boards",
         "rss_feeds",
+        "enrichment_tiers",
         mode="before",
     )
     @classmethod
     def _parse_csv(cls, value: object) -> object:
         return _split_csv(value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _prefer_direct_neon_url(cls, data: object) -> object:
+        """Neon's pooled endpoint (PgBouncer, transaction mode) breaks the LangGraph checkpointer and schema
+        setup, and this app's own pool is small, so it always connects directly. `neon init` writes both
+        DATABASE_URL (pooled) and DATABASE_URL_UNPOOLED; a pooled URL without the unpooled one is converted by
+        dropping `-pooler` from the host, which is Neon's naming for the direct endpoint."""
+        if not isinstance(data, dict):
+            return data
+        url = data.get("database_url")
+        if isinstance(url, str) and "-pooler." in url:
+            direct = data.get("database_url_unpooled")
+            data = {**data, "database_url": direct if isinstance(direct, str) and direct else url.replace("-pooler.", ".", 1)}
+        return data
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _asyncpg_url(cls, value: object) -> object:
+        return _to_asyncpg_url(value) if isinstance(value, str) else value
+
+    @field_validator("checkpoint_database_url", mode="before")
+    @classmethod
+    def _psycopg_url(cls, value: object) -> object:
+        return _to_psycopg_url(value) if isinstance(value, str) and value else value
+
+    @field_validator("candidate_profile_path", "gmail_credentials_path", "gmail_token_path", mode="after")
+    @classmethod
+    def _from_project_root(cls, value: Path) -> Path:
+        return value if value.is_absolute() else (PROJECT_ROOT / value).resolve()
 
     @field_validator("timezone")
     @classmethod
@@ -153,19 +265,20 @@ class Settings(BaseSettings):
         if self.max_required_years < self.candidate_years_experience:
             raise ValueError("MAX_REQUIRED_YEARS cannot be lower than CANDIDATE_YEARS_EXPERIENCE")
         if not self.database_url.startswith("postgresql+asyncpg://"):
-            raise ValueError("DATABASE_URL must use the postgresql+asyncpg:// driver")
-        if self.checkpoint_database_url.startswith("postgresql+"):
-            raise ValueError("CHECKPOINT_DATABASE_URL must be a plain postgresql:// URL (psycopg 3)")
+            raise ValueError("DATABASE_URL must be a PostgreSQL URL (postgresql://...)")
+        self.checkpoint_database_url = self.checkpoint_database_url or _to_psycopg_url(self.database_url)
+        self.celery_broker_url = self.celery_broker_url or self.redis_url
+        self.celery_result_backend = self.celery_result_backend or self.redis_url
+        if self.app_env == "production" and self.api_token is None:
+            raise ValueError("API_TOKEN is required when APP_ENV=production")
         if self.app_env == "production" and not self.dry_run_mode:
-            missing = [
-                name
-                for name, value in (
-                    ("GMAIL_SENDER_EMAIL", self.gmail_sender_email),
+            required = [("GMAIL_SENDER_EMAIL", self.gmail_sender_email)]
+            if self.reply_detection_mode == "push":
+                required += [
                     ("GMAIL_PUBSUB_TOPIC", self.gmail_pubsub_topic),
                     ("PUBSUB_PUSH_AUDIENCE", self.pubsub_push_audience),
-                )
-                if not value
-            ]
+                ]
+            missing = [name for name, value in required if not value]
             if missing:
                 # Sending without reply detection would break the reply kill-switch.
                 raise ValueError(f"Live sending requires reply detection to be configured; missing: {missing}")
@@ -180,6 +293,34 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
+
+    @property
+    def gemini_configured(self) -> bool:
+        return self.google_api_key is not None or self.google_genai_use_vertexai
+
+    @property
+    def llm_providers(self) -> list[str]:
+        """Configured LLM providers, in fallback order."""
+        chain = []
+        if self.gemini_configured:
+            chain.append("gemini")
+        if self.groq_api_key is not None:
+            chain.append("groq")
+        if self.ollama_model:
+            chain.append("ollama")
+        return chain
+
+    @property
+    def decision_backend(self) -> Literal["typesafe", "llm", "none"]:
+        """Which decision layer answers Jev questions."""
+        if self.jev_backend == "typesafe":
+            return "typesafe" if self.typesafe_api_key else "none"
+        llm_ok = bool(self.llm_providers)
+        if self.jev_backend in ("llm", "gemini"):
+            return "llm" if llm_ok else "none"
+        if self.typesafe_api_key:
+            return "typesafe"
+        return "llm" if llm_ok else "none"
 
 
 @lru_cache(maxsize=1)

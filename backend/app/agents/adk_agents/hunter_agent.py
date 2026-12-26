@@ -187,7 +187,8 @@ async def probe_ats_boards(company_name: str, slug_guesses: list[str], company_d
         company_domain: The company's website domain if known, e.g. "razorpay.com".
 
     Returns:
-        A dict with `found` (list of boards with ats, slug, open_jobs, config_entry) and `checked` count.
+        A dict with `found` (boards with at least one open job: ats, slug, open_jobs, config_entry) and the
+        number of (slug, ATS) combinations `checked`.
     """
     slugs = [s.strip().lower() for s in slug_guesses if _SLUG_RX.match(s.strip().lower())][:5]
     found: list[dict[str, Any]] = []
@@ -202,6 +203,8 @@ async def probe_ats_boards(company_name: str, slug_guesses: list[str], company_d
             except Exception:  # retries exhausted, bad JSON: treat as not found
                 return
             jobs = _count_jobs(ats, data)
+            if jobs == 0:  # Workable answers 200 with an empty list for many unknown slugs: not a real board
+                return
             entry = f"{slug}={company_domain}" if company_domain else slug
             found.append({"ats": ats, "slug": slug, "open_jobs": jobs, "config_entry": entry, "settings_variable": var})
 
@@ -249,4 +252,5 @@ async def discover_boards(companies: list[dict[str, str]], settings: Settings | 
         output_model=BoardDiscovery,
         settings=settings,
         timeout_s=240,
+        require_gemini=True,  # probe tool calls run on Gemini function calling
     )

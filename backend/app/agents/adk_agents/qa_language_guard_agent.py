@@ -25,6 +25,7 @@ from app.agents.adk_agents._runtime import AgentRunError, gen_config, run_agent
 from app.agents.adk_agents.outreach_writer_agent import word_bounds
 from app.agents.jev_gates import qa_gate
 from app.core.config import Settings, settings as default_settings
+from app.services.llm_providers import build_model
 from app.models.entities import SequenceStep
 from app.models.schemas import (
     CandidateProfile,
@@ -179,7 +180,7 @@ def build_qa_reviewer_agent(settings: Settings | None = None) -> LlmAgent:
     return LlmAgent(
         name="qa_language_guard_reviewer",
         description="Turns QA failures into a structured, actionable critique for the outreach writer.",
-        model=s.gemini_fast_model,
+        model=build_model(s.gemini_fast_model, s),
         instruction=_reviewer_instruction,
         output_schema=ReviewerCritique,
         output_key=REVIEW_KEY,

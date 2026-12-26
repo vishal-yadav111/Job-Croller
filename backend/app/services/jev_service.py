@@ -15,6 +15,9 @@ Rules this module enforces:
     `result=None, confidence=0.0, escalate=True` (and is logged), so the graph keeps running and a human
     decides.
 
+Backends: TypeSafe Jev (TYPESAFE_API_KEY), or the free LLM judge (Gemini -> Groq -> Ollama, app/services/gemini_judge.py) when no
+TypeSafe key is set (JEV_BACKEND=auto). The judge uses JUDGE_CONFIDENCE_THRESHOLD (stricter by default).
+
 Confidence for Noul: the API returns only p(yes). We use max(p, 1 - p): 0.5 means "no idea" and 1.0 means
 "certain". With the default 0.70 threshold, 0.30 < p(yes) < 0.70 escalates.
 """
@@ -223,12 +226,27 @@ class JevService:
         self._client_loop: asyncio.AbstractEventLoop | None = None
 
     @property
+    def backend(self) -> str:
+        return self._settings.decision_backend
+
+    @property
     def threshold(self) -> float:
+        if self.backend == "llm":
+            return self._settings.judge_confidence_threshold
         return self._settings.jev_confidence_threshold
 
     @property
+    def requested_model(self) -> str:
+        if self.backend == "llm":
+            s = self._settings
+            if s.gemini_configured:
+                return s.judge_model or s.gemini_fast_model
+            return s.groq_model if s.groq_api_key is not None else (s.ollama_model or "none")
+        return self._settings.jev_model
+
+    @property
     def configured(self) -> bool:
-        return self._client_factory is not None or self._settings.typesafe_api_key is not None
+        return self._client_factory is not None or self.backend != "none"
 
     def _get_client(self) -> AsyncTypeSafeClient:
         # httpx connection pools are bound to the event loop that created them. Celery tasks run each job
@@ -237,6 +255,10 @@ class JevService:
         if self._client is None or self._client_loop is not loop:
             if self._client_factory is not None:
                 self._client = self._client_factory()
+            elif self.backend == "llm":
+                from app.services.gemini_judge import LlmJudgeClient
+
+                self._client = LlmJudgeClient(self._settings)  # type: ignore[assignment]
             else:
                 key = self._settings.typesafe_api_key
                 assert key is not None  # guarded by `configured`
@@ -277,13 +299,13 @@ class JevService:
         response: SystemOneResponse | None = None
         error: str | None = None
         if not self.configured:
-            error = "TYPESAFE_API_KEY is not configured"
+            error = "No decision backend: set TYPESAFE_API_KEY or GOOGLE_API_KEY"
         else:
             try:
                 response = await self._get_client().system_one(
                     state=state,  # type: ignore[arg-type]
                     questions={name: _to_sdk(q) for name, q in questions.items()},
-                    model=self._settings.jev_model,
+                    model=self.requested_model,
                 )
             except TypeSafeError as exc:
                 error = f"{type(exc).__name__}: {exc}"
@@ -458,7 +480,7 @@ class JevService:
             confidence=result.confidence,
             confidence_threshold=threshold,
             escalated=result.escalate,
-            model_requested=self._settings.jev_model,
+            model_requested=self.requested_model,
             model_version=batch.model_version,
             latency_ms=batch.latency_ms,
             # Token usage is per request; record it once, on the first question of the batch.

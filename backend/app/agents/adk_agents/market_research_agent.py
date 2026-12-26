@@ -8,6 +8,8 @@ Runs weekly (Celery beat) and on demand (POST /api/research/run). Produces two `
     highlighted, email length, send hour, sequence step and fit tier, with recommendations.
 
 Pipeline: SequentialAgent[ market_researcher (google_search) -> research_synthesizer (output_schema) ].
+With RESEARCH_WEB_SEARCH=false (default: Google Search grounding is not on the Gemini free tier) only the
+synthesizer runs, on the postings the platform collected itself: real, first-hand demand data.
 The researcher and the synthesizer are separate because Gemini cannot combine the built-in search tool
 with a response schema in one call. All platform numbers are computed in SQL/Python here; the model only
 interprets them, and is told the sample sizes so it does not over-claim from a handful of emails.
@@ -31,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.adk_agents._runtime import AgentRun, gen_config, run_agent
 from app.agents.langchain_rag import load_profile
 from app.core.config import Settings, settings as default_settings
+from app.services.llm_providers import build_model
 from app.models.entities import (
     EmailThread,
     FitTier,
@@ -242,9 +245,11 @@ works for them. You get:
 - PLATFORM FUNNEL: its own outreach results with sample sizes.
 
 Rules:
-- `market`: combine the web notes with the platform's own posting data (the latter is first-hand: say so
-  when they agree or conflict). For each trend, state whether the candidate has it, partially has it or
-  is missing it. Salary bands must come from the notes; keep currency and period.
+- `market`: combine the web notes (if any) with the platform's own posting data (the latter is first-hand:
+  say so when they agree or conflict). If web research is disabled, base the market view only on the
+  platform's postings and say that in `summary`. For each trend, state whether the candidate has it,
+  partially has it or is missing it. Salary bands must come from the notes or from the platform's posted
+  salaries (keep currency and period, give n); if neither has data, leave `salary_bands` empty.
 - `platform`: interpret only the numbers given. If a breakdown has fewer than 20 sends, call it
   anecdotal in `data_sufficiency` and do not base a high-priority recommendation on it alone. With no
   sends yet, recommend what to measure first.
@@ -261,13 +266,26 @@ INPUT DATA (JSON):
 def _synth_instruction(ctx: ReadonlyContext) -> str:
     # Instruction providers bypass ADK templating, so plain str.format is safe here.
     return _SYNTH_INSTRUCTION.format(
-        notes=ctx.state.get(NOTES_KEY, "(no notes: web research failed)"),
+        notes=ctx.state.get(NOTES_KEY, "(none: web research is disabled or failed; use the platform's postings)"),
         data=ctx.state.get(INPUT_KEY, "{}"),
     )
 
 
-def build_market_research_agent(settings: Settings | None = None) -> SequentialAgent:
+def build_market_research_agent(settings: Settings | None = None) -> SequentialAgent | LlmAgent:
+    """Web research + synthesis, or synthesis only when RESEARCH_WEB_SEARCH=false (free tier)."""
     s = settings or default_settings
+    synthesizer = LlmAgent(
+        name="research_synthesizer",
+        description="Synthesises research and platform metrics into a structured weekly report.",
+        model=build_model(s.gemini_pro_model, s),
+        instruction=_synth_instruction,
+        output_schema=ResearchSynthesis,
+        output_key=OUTPUT_KEY,
+        include_contents="none",
+        generate_content_config=gen_config(temperature=0.2, max_output_tokens=16384),
+    )
+    if not s.research_web_search or not s.gemini_configured:
+        return synthesizer  # google_search is a Gemini tool; without Gemini the report uses platform data only
     researcher = LlmAgent(
         name="market_researcher",
         description="Researches current market demand and salary bands with Google Search.",
@@ -277,16 +295,6 @@ def build_market_research_agent(settings: Settings | None = None) -> SequentialA
         output_key=NOTES_KEY,
         include_contents="none",
         generate_content_config=gen_config(temperature=0.2, max_output_tokens=8192),
-    )
-    synthesizer = LlmAgent(
-        name="research_synthesizer",
-        description="Synthesises research and platform metrics into a structured weekly report.",
-        model=s.gemini_pro_model,
-        instruction=_synth_instruction,
-        output_schema=ResearchSynthesis,
-        output_key=OUTPUT_KEY,
-        include_contents="none",
-        generate_content_config=gen_config(temperature=0.2, max_output_tokens=16384),
     )
     return SequentialAgent(
         name="market_research_agent",

@@ -27,6 +27,7 @@ from google.genai import types
 from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings, settings as default_settings
+from app.services.llm_providers import fallback_timeout_s
 
 log = logging.getLogger(__name__)
 
@@ -41,19 +42,28 @@ class AgentRunError(RuntimeError):
 
 
 class GeminiNotConfigured(AgentRunError):
-    pass
+    """No LLM provider is configured (or the agent needs Gemini tools and Gemini is not configured)."""
 
 
-def ensure_gemini_env(settings: Settings | None = None) -> None:
-    """ADK and google-genai read credentials from the environment; mirror the validated settings there."""
+def ensure_gemini_env(settings: Settings | None = None, *, require_gemini: bool = False) -> None:
+    """ADK and google-genai read credentials from the environment; mirror the validated settings there.
+
+    Raises GeminiNotConfigured when no provider of the Gemini -> Groq -> Ollama chain is configured, or,
+    with `require_gemini`, when Gemini itself is missing (agents that use Gemini-only tools).
+    """
     s = settings or default_settings
     if s.google_genai_use_vertexai:
         os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "TRUE")
         return
-    if s.google_api_key is None and not os.environ.get("GOOGLE_API_KEY"):
-        raise GeminiNotConfigured("GOOGLE_API_KEY is not configured")
     if s.google_api_key is not None:
         os.environ.setdefault("GOOGLE_API_KEY", s.google_api_key.get_secret_value())
+        return
+    if os.environ.get("GOOGLE_API_KEY"):
+        return
+    if require_gemini:
+        raise GeminiNotConfigured("this agent uses Gemini tools: set GOOGLE_API_KEY in .env")
+    if not s.llm_providers:
+        raise GeminiNotConfigured("no LLM configured: set GOOGLE_API_KEY, GROQ_API_KEY or OLLAMA_MODEL in .env")
 
 
 @dataclass(slots=True)
@@ -87,13 +97,17 @@ async def run_agent(
     timeout_s: float = 120.0,
     settings: Settings | None = None,
     initial_state: dict[str, Any] | None = None,
+    require_gemini: bool = False,
 ) -> AgentRun[Any]:
     """Run `agent` once on `payload` and return what it wrote to `state[output_key]`.
 
     With `output_model`, the value is validated into that Pydantic model (ADK already enforces the schema;
     this re-validation also covers sequential pipelines whose last agent wrote the key).
     """
-    ensure_gemini_env(settings)
+    s = settings or default_settings
+    ensure_gemini_env(s, require_gemini=require_gemini)
+    if not require_gemini:
+        timeout_s += fallback_timeout_s(s)  # room for Groq / Ollama to take over a failed Gemini call
     session_service = InMemorySessionService()
     runner = Runner(app_name=APP_NAME, agent=agent, session_service=session_service)
     session = await session_service.create_session(
@@ -131,6 +145,10 @@ async def run_agent(
         await asyncio.wait_for(consume(), timeout=timeout_s)
     except TimeoutError as exc:
         raise AgentRunError(f"{agent.name} timed out after {timeout_s:.0f}s") from exc
+    except ValidationError as exc:
+        # ADK validates output_schema itself; truncated or malformed model JSON surfaces here. Wrapping it
+        # makes it retryable by the graph's RetryPolicy instead of failing the job outright.
+        raise AgentRunError(f"{agent.name} returned output that does not match its schema: {exc}") from exc
     finally:
         await runner.close()
 

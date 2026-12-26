@@ -2,7 +2,7 @@
 
 Pipeline (LangChain):
   1. JD problem extraction: ChatPromptTemplate -> ChatGoogleGenerativeAI.with_structured_output(JDProblems).
-     Falls back to a deterministic extractor when Gemini is not configured.
+     JD_EXTRACTION_MODE=rules (default, free-tier friendly) or no Gemini key: a deterministic extractor.
   2. Retrieval: `EvidenceRetriever` (a LangChain BaseRetriever) runs a pgvector cosine search over
      `evidence_items.embedding` with a Gemini RETRIEVAL_QUERY embedding of the problems.
   3. Hybrid re-rank: 0.65 x semantic similarity + 0.35 x lexical overlap (tech stack + problem domains),
@@ -201,8 +201,8 @@ class JDProblemExtractor:
         return JD_PROBLEMS_PROMPT | self._llm.with_structured_output(JDProblems)
 
     async def extract(self, job: JobBrief) -> JDProblems:
-        if self._llm is None and not gemini_configured(self.settings):
-            return extract_problems_deterministic(job)
+        if self._llm is None and (self.settings.jd_extraction_mode == "rules" or not gemini_configured(self.settings)):
+            return extract_problems_deterministic(job)  # JD_EXTRACTION_MODE=rules saves one Gemini call per job
         try:
             result = await self._chain().ainvoke(
                 {"company": job.company, "title": job.title, "jd_text": job.jd_text[:12000]}
@@ -279,8 +279,13 @@ _TECH_ALIASES = {
 }
 
 
+# Relational databases transfer: "optimise PostgreSQL queries" is evidenced by SQL Server tuning work.
+_FAMILIES = {"postgresql": "sql", "mysql": "sql", "sql server": "sql"}
+
+
 def _canon(tech: str) -> str:
-    return _TECH_ALIASES.get(tech.lower(), tech).lower()
+    name = _TECH_ALIASES.get(tech.lower(), tech).lower()
+    return _FAMILIES.get(name, name)
 
 
 def _tokens(text: str) -> set[str]:

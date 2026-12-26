@@ -1,0 +1,354 @@
+// Shapes returned by the FastAPI backend (backend/app/main.py).
+
+export type PipelineStatus =
+  | "discovered"
+  | "rejected"
+  | "drafted"
+  | "qa_failed"
+  | "awaiting_approval"
+  | "sent"
+  | "followup_scheduled"
+  | "replied"
+  | "closed";
+
+export type FitTier = "TIER_1_MUST_APPLY" | "TIER_2_BACKUP" | "REJECT";
+export type ApprovalStatus = "pending" | "approved" | "edited_and_approved" | "rejected" | "expired";
+export type ApprovalType = "send_email" | "send_followup" | "fit_review" | "contact_needed";
+export type ThreadStatus = "active" | "replied" | "closed";
+export type ReplyClass =
+  | "INTERVIEW_INVITE"
+  | "TECHNICAL_ASSIGNMENT"
+  | "REQUEST_FOR_INFO"
+  | "REJECTION"
+  | "AUTO_REPLY_OOO"
+  | "OTHER";
+
+export interface Health {
+  status: "ok" | "degraded";
+  database: boolean;
+  redis: boolean;
+  dry_run: boolean;
+}
+
+export interface Dashboard {
+  funnel: Partial<Record<PipelineStatus, number>>;
+  fit_tiers: Partial<Record<FitTier, number>>;
+  sent_last_30d: number;
+  reply_rate_30d: number | null;
+  pending_approvals: number;
+  scheduled_emails: number;
+  sends_today: number;
+  daily_cap: number;
+  outbound_paused: boolean;
+  dry_run: boolean;
+  decision_backend: "typesafe" | "llm" | "none";
+  llm_providers: ("gemini" | "groq" | "ollama")[];
+  reply_detection: "poll" | "push";
+  send_window: string;
+}
+
+export interface JobRow {
+  id: number;
+  title: string;
+  company: string;
+  company_domain: string | null;
+  location: string | null;
+  remote_type: string;
+  source: string;
+  source_url: string;
+  apply_url: string | null;
+  status: PipelineStatus;
+  fit_tier: FitTier | null;
+  fit_probability: number | null;
+  deterministic_reject_reason: string | null;
+  tech_stack: string[];
+  posted_at: string | null;
+  created_at: string | null;
+  has_pipeline: boolean;
+}
+
+export interface QAAuditRow {
+  attempt: number;
+  reviewer: "jev" | "adk" | "human";
+  passed: boolean;
+  fulfillment: number | null;
+  language: number | null;
+  hallucination_risk: number | null;
+  spam_risk: number | null;
+  critique: string | null;
+  unsupported_claims: string[];
+}
+
+export interface OutreachRow {
+  id: number;
+  step: "initial" | "followup_day4" | "final_day10";
+  status: string;
+  subject: string;
+  body: string;
+  word_count: number;
+  evidence: string[];
+  dry_run: boolean;
+  scheduled_for: string | null;
+  sent_at: string | null;
+  gmail_draft_id: string | null;
+  cancelled_reason: string | null;
+  error: string | null;
+  contact: { email: string; full_name: string | null; role_title: string | null } | null;
+  qa: QAAuditRow[];
+}
+
+export interface JevDecisionRow {
+  gate: string;
+  question: string;
+  result: Record<string, unknown>;
+  confidence: number;
+  threshold: number;
+  escalated: boolean;
+  model_version: string;
+  latency_ms: number;
+}
+
+export interface JobDetail extends JobRow {
+  jd_text: string;
+  min_years_required: number | null;
+  fit_rationale: FitDecision | null;
+  outreach: OutreachRow[];
+  approvals: Approval[];
+  decisions: JevDecisionRow[];
+}
+
+export interface FitDecision {
+  passed?: boolean | null;
+  tier?: FitTier | null;
+  match_probability?: number | null;
+  escalate?: boolean;
+  reason?: string | null;
+}
+
+export interface PipelineView {
+  job_id: number;
+  status: string | null;
+  next: string[];
+  waiting: boolean;
+  interrupts: { id: string; value: Record<string, unknown> }[];
+  errors: string[];
+  reject_reason: string | null;
+  qa_history: Record<string, unknown>[];
+  selected_projects: { slug: string; name: string; relevance: number; matched_on: string[] }[] | null;
+}
+
+export interface JobRef {
+  id: number;
+  company: string;
+  title: string;
+  url: string;
+}
+
+export interface ContactRef {
+  email: string;
+  full_name: string | null;
+  role_title: string | null;
+  contact_type: string | null;
+  verification_status: string | null;
+}
+
+export interface QASummary {
+  passed: boolean | null;
+  fulfillment_score: number | null;
+  language_score: number | null;
+  hallucination_risk: number | null;
+  spam_risk: number | null;
+  critique_text: string | null;
+  attempt: number | null;
+}
+
+export interface EmailApprovalPayload {
+  type: "send_email" | "send_followup";
+  outreach_id: number;
+  step?: string;
+  dry_run: boolean;
+  flags: string[];
+  job: JobRef;
+  contact: ContactRef;
+  draft: { subject: string; body: string };
+  evidence?: { slug: string; name: string; relevance: number; matched_on: string[] }[];
+  previous_email?: { subject: string; body: string; sent_at: string };
+  qa: QASummary;
+  jev_fit_decision?: FitDecision;
+}
+
+export interface FitReviewPayload {
+  type: "fit_review";
+  job: JobRef;
+  jev_fit_decision: FitDecision | null;
+  question: string;
+}
+
+export interface ContactNeededPayload {
+  type: "contact_needed";
+  job: JobRef;
+  apply_url: string;
+  enrichment_errors: string[];
+  question: string;
+}
+
+export type ApprovalPayload = EmailApprovalPayload | FitReviewPayload | ContactNeededPayload;
+
+export interface Approval {
+  id: number;
+  kind: string;
+  type: ApprovalType | null;
+  status: ApprovalStatus;
+  job_id: number | null;
+  outreach_id: number | null;
+  reason: string;
+  payload: ApprovalPayload;
+  edited_payload: { subject: string; body: string } | null;
+  created_at: string | null;
+  decided_at: string | null;
+  decided_by: string | null;
+  note: string | null;
+}
+
+export interface ThreadRow {
+  id: number;
+  status: ThreadStatus;
+  job_id: number | null;
+  job_title: string | null;
+  company: string | null;
+  reply_classification: ReplyClass | null;
+  reply_received_at: string | null;
+  kill_switch_triggered_at: string | null;
+  next_followup_step: string | null;
+  next_followup_due_at: string | null;
+}
+
+export interface ThreadDetail {
+  id: number;
+  status: ThreadStatus;
+  job_id: number | null;
+  reply_classification: ReplyClass | null;
+  messages: {
+    direction: "outbound" | "inbound";
+    from: string | null;
+    to: string | null;
+    subject: string | null;
+    body: string | null;
+    at: string | null;
+    classification: ReplyClass | null;
+    confidence: number | null;
+  }[];
+}
+
+export interface Recommendation {
+  area: string;
+  action: string;
+  rationale: string;
+  priority: "high" | "medium" | "low" | string;
+}
+
+export interface TrendItem {
+  name: string;
+  evidence: string;
+  relevance_to_candidate: string;
+}
+
+export interface MarketFindings {
+  trending_stacks?: TrendItem[];
+  ai_agent_skills?: TrendItem[];
+  salary_bands?: { market: string; role: string; yoe_band: string; range_text: string; source_note: string }[];
+  skill_gaps?: string[];
+  platform_postings?: JobMarketStats;
+}
+
+export interface JobMarketStats {
+  postings_seen: number;
+  top_stack_all: [string, number][];
+  top_stack_in_fit_roles: [string, number][];
+  top_locations: [string, number][];
+  remote_mix: Record<string, number>;
+  salary_midpoints: Record<string, { n: number; median: number; min: number; max: number }>;
+}
+
+export interface PlatformFindings {
+  data_sufficiency?: string;
+  findings?: string[];
+  metrics?: PlatformStats;
+}
+
+export interface ResearchReport {
+  id: number;
+  type: "market_intelligence" | "platform_optimization";
+  period_start: string;
+  period_end: string;
+  summary: string;
+  findings: MarketFindings & PlatformFindings;
+  recommendations: Recommendation[];
+  sources: { title: string; uri: string }[];
+  model_version: string;
+  triggered_by: string;
+  created_at: string | null;
+}
+
+export interface Breakdown {
+  key: string;
+  sent: number;
+  replied: number;
+  reply_rate: number | null;
+  positive: number;
+  positive_rate: number | null;
+}
+
+export interface PlatformStats {
+  funnel: {
+    jobs_discovered: number;
+    passed_deterministic_filter: number;
+    fit_tier_1: number;
+    fit_tier_2: number;
+    rejected: number;
+    emails_sent: number;
+    threads_started: number;
+    threads_with_human_reply: number;
+    threads_with_interview_or_assignment: number;
+    reply_rate: number | null;
+    interview_rate: number | null;
+  };
+  by_project_highlighted: Breakdown[];
+  by_email_length_words: Breakdown[];
+  by_send_hour_local: Breakdown[];
+  by_fit_tier: Breakdown[];
+  reply_after_step: Record<string, number>;
+  note: string;
+}
+
+export interface WeeklyReport {
+  days: number;
+  platform: PlatformStats;
+  qa: { reviewer: string; audits: number; passed: number }[];
+  jev_escalations: number;
+}
+
+export interface Autofill {
+  job: { id: number; title: string; company: string; apply_url: string };
+  fields: Record<string, string>;
+  answers: {
+    why_this_role: string;
+    relevant_projects: { name: string; summary: string; claims: string[] }[];
+  };
+  policy: { auto_submit: false; note: string };
+}
+
+export interface BoardDiscoveryResult {
+  discovery: {
+    boards: { company: string; ats: string; board_token: string; open_jobs: number; config_entry: string }[];
+    not_found: string[];
+  };
+  model_version: string | null;
+  latency_ms: number;
+}
+
+export interface LiveEvent {
+  type: string;
+  at: string;
+  [key: string]: unknown;
+}

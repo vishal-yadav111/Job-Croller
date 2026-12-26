@@ -456,6 +456,8 @@ class EmailMessage(Base):
     snippet: Mapped[str | None] = mapped_column(Text)
     body_text: Mapped[str | None] = mapped_column(Text)
     internal_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # RFC 822 Message-ID, used as In-Reply-To/References so follow-ups thread in the recipient's client.
+    rfc822_message_id: Mapped[str | None] = mapped_column(String(998))
     classification: Mapped[ReplyClassification | None] = mapped_column(_enum_column(ReplyClassification))
     classification_confidence: Mapped[float | None] = mapped_column(Float)
     jev_request_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))

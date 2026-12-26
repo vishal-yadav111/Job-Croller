@@ -2,12 +2,12 @@
   "_comment": "Source of truth for every claim an outreach email may make. The QA gate rejects any metric, project or skill that is not listed here. Fill the empty identity fields before the first real send.",
   "schema_version": 1,
   "identity": {
-    "full_name": "",
-    "first_name": "",
-    "email": "",
-    "phone": "",
-    "linkedin_url": "",
-    "github_url": "",
+    "full_name": "Vishal Yadav",
+    "first_name": "Vishal",
+    "email": "vishalyadav936969@gmail.com",
+    "phone": "9369692770",
+    "linkedin_url": "https://www.linkedin.com/in/vishal-yadav-a456aa275/",
+    "github_url": "https://github.com/vishal-yadav111",
     "portfolio_url": "",
     "resume_url": ""
   },
@@ -17,7 +17,11 @@
     "current": "Delhi NCR, India",
     "open_to_relocation": "local (within India)",
     "open_to_remote": true,
-    "preferred_work_modes": ["remote", "hybrid", "onsite"]
+    "preferred_work_modes": [
+      "remote",
+      "hybrid",
+      "onsite"
+    ]
   },
   "target_roles": [
     "Full Stack Engineer",
@@ -27,21 +31,66 @@
     "Software Engineer II"
   ],
   "skills": {
-    "languages": ["JavaScript", "TypeScript", "Python", "C", "C++", "SQL"],
-    "backend": ["Node.js", "NestJS", "Express.js", "FastAPI", "WebSockets", "REST APIs"],
-    "frontend": ["React.js", "Next.js"],
-    "databases": ["SQL Server", "PostgreSQL", "MongoDB"],
-    "ai_ml": ["RAG", "Gemini Flash", "Pinecone", "Multi-agent systems", "OpenCV"],
-    "security": ["JWT", "RBAC", "IDS/IPS", "Deep packet inspection"],
-    "devops": ["Docker"]
+    "languages": [
+      "JavaScript",
+      "TypeScript",
+      "Python",
+      "C",
+      "C++",
+      "SQL"
+    ],
+    "backend": [
+      "Node.js",
+      "NestJS",
+      "Express.js",
+      "FastAPI",
+      "WebSockets",
+      "REST APIs"
+    ],
+    "frontend": [
+      "React.js",
+      "Next.js"
+    ],
+    "databases": [
+      "SQL Server",
+      "PostgreSQL",
+      "MongoDB"
+    ],
+    "ai_ml": [
+      "RAG",
+      "Gemini Flash",
+      "Pinecone",
+      "Multi-agent systems",
+      "OpenCV"
+    ],
+    "security": [
+      "JWT",
+      "RBAC",
+      "IDS/IPS",
+      "Deep packet inspection"
+    ],
+    "devops": [
+      "Docker"
+    ]
   },
   "evidence_bank": [
     {
       "slug": "volonexus-ai",
       "name": "VoloNexus.AI",
       "summary": "Autonomous multi-agent scheduler built with Gemini Flash, RAG and Pinecone.",
-      "tech_stack": ["Python", "Gemini Flash", "RAG", "Pinecone", "Multi-agent systems"],
-      "problem_domains": ["agentic AI", "scheduling automation", "retrieval-augmented generation", "LLM orchestration"],
+      "tech_stack": [
+        "Python",
+        "Gemini Flash",
+        "RAG",
+        "Pinecone",
+        "Multi-agent systems"
+      ],
+      "problem_domains": [
+        "agentic AI",
+        "scheduling automation",
+        "retrieval-augmented generation",
+        "LLM orchestration"
+      ],
       "verified_claims": [
         "built an autonomous multi-agent scheduler",
         "used Gemini Flash with RAG over a Pinecone vector index"
@@ -51,8 +100,17 @@
       "slug": "enterprise-asset-intelligence",
       "name": "Enterprise Asset Intelligence Platform",
       "summary": "Asset intelligence platform supporting Lenovo, Dell and Flipkart workflows; reduced SQL Server load by 70%.",
-      "tech_stack": ["Node.js", "SQL Server", "React.js"],
-      "problem_domains": ["enterprise B2B platforms", "database performance", "workflow automation", "high-volume data"],
+      "tech_stack": [
+        "Node.js",
+        "SQL Server",
+        "React.js"
+      ],
+      "problem_domains": [
+        "enterprise B2B platforms",
+        "database performance",
+        "workflow automation",
+        "high-volume data"
+      ],
       "verified_claims": [
         "supported Lenovo, Dell and Flipkart workflows",
         "reduced SQL Server load by 70%"
@@ -62,8 +120,20 @@
       "slug": "ot-cyberguard",
       "name": "OT CyberGuard",
       "summary": "Industrial (OT) security platform with a FastAPI IDS/IPS gateway, a C/C++ deep-packet-inspection engine and a WebSocket dashboard supporting 100+ devices.",
-      "tech_stack": ["FastAPI", "Python", "C", "C++", "WebSockets"],
-      "problem_domains": ["cybersecurity", "industrial IoT", "real-time systems", "network protocols", "systems programming"],
+      "tech_stack": [
+        "FastAPI",
+        "Python",
+        "C",
+        "C++",
+        "WebSockets"
+      ],
+      "problem_domains": [
+        "cybersecurity",
+        "industrial IoT",
+        "real-time systems",
+        "network protocols",
+        "systems programming"
+      ],
       "verified_claims": [
         "built a FastAPI IDS/IPS gateway",
         "wrote a C/C++ deep-packet-inspection engine",
@@ -74,8 +144,15 @@
       "slug": "opencv-device-grading",
       "name": "OpenCV Device-Grading App",
       "summary": "Computer-vision system that automates device inspection and grading.",
-      "tech_stack": ["Python", "OpenCV"],
-      "problem_domains": ["computer vision", "quality inspection automation", "re-commerce / device refurbishment"],
+      "tech_stack": [
+        "Python",
+        "OpenCV"
+      ],
+      "problem_domains": [
+        "computer vision",
+        "quality inspection automation",
+        "re-commerce / device refurbishment"
+      ],
       "verified_claims": [
         "built a computer-vision app that automates device inspection and grading"
       ]

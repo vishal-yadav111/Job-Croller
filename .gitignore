@@ -26,3 +26,7 @@ out/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local run state (start.bat)
+.run/
+.neon

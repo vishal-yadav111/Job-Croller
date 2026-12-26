@@ -28,7 +28,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlparse
 
 import feedparser
 import httpx
@@ -254,12 +253,6 @@ def compute_dedup_hash(company_key: str, normalized_title: str, normalized_locat
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def _domain_of(url: str | None) -> str | None:
-    if not url:
-        return None
-    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
-    return host or None
-
 
 def _parse_dt(value: Any) -> datetime | None:
     if value in (None, ""):
@@ -380,10 +373,18 @@ class BoardSpec:
     token: str
     domain: str | None = None
 
+    _DOMAIN_RX = re.compile(r"^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}$")
+
     @classmethod
     def parse(cls, entry: str) -> BoardSpec:
-        token, _, domain = entry.partition("=")
-        return cls(token=token.strip(), domain=(domain.strip().lower().removeprefix("www.") or None))
+        """'token' or 'token=domain'. Feed URLs may contain '=' in their query string, so only a trailing
+        '=<something that looks like a domain>' is treated as the company domain."""
+        entry = entry.strip()
+        token, sep, maybe_domain = entry.rpartition("=")
+        candidate = maybe_domain.strip().lower()
+        if sep and token and cls._DOMAIN_RX.match(candidate):
+            return cls(token=token.strip(), domain=candidate.removeprefix("www."))
+        return cls(token=entry, domain=None)
 
 
 class Connector(ABC):
@@ -577,7 +578,11 @@ class RSSConnector(Connector):
                 continue
             m = self._COMPANY_COLON.match(raw_title) or self._AT_COMPANY.match(raw_title)
             title, company = (m.group("title").strip(), m.group("company").strip()) if m else (raw_title, None)
-            company = company or e.get("author") or _domain_of(link) or "unknown"
+            company = company or e.get("author")
+            if not company:
+                # Aggregator feeds without a parseable employer: the feed's own domain is not the employer,
+                # and a job with no company can't be deduplicated or reached, so skip it.
+                continue
             jd = html_to_text(e.get("summary") or e.get("description"))
             published = e.get("published_parsed") or e.get("updated_parsed")
             jobs.append(
