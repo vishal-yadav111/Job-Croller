@@ -1,0 +1,52 @@
+# JobPilot OS backend — Python 3.12 (Docker image). Ranges allow patch/minor updates within tested majors.
+
+# --- Agent frameworks --------------------------------------------------------
+google-adk>=2.0.0,<3
+langgraph>=1.3.6,<2
+langgraph-checkpoint-postgres>=3.0,<4
+langchain>=1.0,<2
+langchain-core>=1.0,<2
+langchain-google-genai>=4.0,<5
+google-genai>=1.0
+
+# --- TypeSafe Jev ------------------------------------------------------------
+# The official client. The PyPI package named "typesafe" is an unrelated type-assertion library.
+# We call typesafe-sdk directly (not the `jev` decorator package) because confidence-gated routing
+# needs the calibrated probabilities, which the decorator discards.
+typesafe-sdk>=0.7,<0.8
+
+# --- API ---------------------------------------------------------------------
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.9,<3
+pydantic-settings>=2.7,<3
+email-validator>=2.2
+
+# --- Data --------------------------------------------------------------------
+sqlalchemy[asyncio]>=2.0.36,<2.2
+asyncpg>=0.30
+psycopg[binary]>=3.2
+psycopg-pool>=3.2
+pgvector>=0.3.6
+alembic>=1.14
+
+# --- Queue -------------------------------------------------------------------
+celery[redis]>=5.4,<6
+redis>=5.2
+
+# --- Gmail / Google Cloud ----------------------------------------------------
+google-api-python-client>=2.150
+google-auth>=2.35
+google-auth-oauthlib>=1.2
+google-auth-httplib2>=0.2
+google-cloud-pubsub>=2.26
+requests>=2.32              # google.auth.transport.requests (token refresh, Pub/Sub OIDC check)
+
+# --- HTTP / utils ------------------------------------------------------------
+httpx>=0.27
+tenacity>=9.0
+feedparser>=6.0
+dnspython>=2.7              # MX checks before enrichment
+python-dotenv>=1.0
+structlog>=24.4
+tzdata>=2024.2
