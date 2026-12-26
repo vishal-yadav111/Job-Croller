@@ -273,10 +273,9 @@ _TECH_ALIASES = {
     "gemini flash": "LLM",
     "multi-agent systems": "AI Agents",
     "pinecone": "Vector DB",
-    "express.js": "Express",
     "react.js": "React",
-    "next.js": "Next.js",
-    "websockets": "WebSockets",
+    "postgres": "PostgreSQL",
+    "mongo": "MongoDB",
 }
 
 
