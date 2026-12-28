@@ -42,8 +42,9 @@ EXCLUDED: list[str] = [
 
 # Remote roles: the location must be open to someone working from India.
 _INDIA_PLACES = (
-    r"india|delhi|ncr|noida|gurgaon|gurugram|faridabad|ghaziabad|bangalore|bengaluru|mumbai|pune|hyderabad|"
-    r"chennai|kolkata|ahmedabad|jaipur|chandigarh|kochi|indore|trivandrum|coimbatore"
+    r"india|delhi|ncr|noida|gurgaon|gurugram|faridabad|ghaziabad|bangalore|bengaluru|mumbai|navi mumbai|thane|"
+    r"pune|pimpri|hyderabad|secunderabad|chennai|kolkata|ahmedabad|jaipur|chandigarh|kochi|indore|trivandrum|"
+    r"coimbatore|andhra pradesh|visakhapatnam|vizag|vijayawada|tirupati|amaravati|guntur"
 )
 _OPEN_TO_INDIA = re.compile(
     rf"worldwide|anywhere|global|international|all countries|any location|\bapac\b|\basia\b|{_INDIA_PLACES}",
@@ -102,6 +103,22 @@ def search_criteria(settings: Settings | None = None) -> dict[str, Any]:
         sources.append(f"{boards} company career boards (Greenhouse / Lever / Ashby / Workable)")
     if s.remotive_categories:
         sources.append("Remotive")
+    if s.arbeitnow_enabled:
+        sources.append("Arbeitnow")
+    if s.working_nomads_enabled:
+        sources.append("Working Nomads")
+    if s.jobicy_tags:
+        sources.append("Jobicy API")
+    if s.remoteok_enabled:
+        sources.append("RemoteOK")
+    if s.himalayas_enabled:
+        sources.append("Himalayas API")
+    if s.the_muse_enabled:
+        sources.append("The Muse API")
+    if s.smartrecruiters_boards:
+        sources.append(f"{len(s.smartrecruiters_boards)} SmartRecruiters boards")
+    if s.recruitee_boards:
+        sources.append(f"{len(s.recruitee_boards)} Recruitee boards")
     if s.hn_whos_hiring:
         sources.append("Hacker News 'Who is hiring?'")
     if s.adzuna_app_id and s.adzuna_app_key:

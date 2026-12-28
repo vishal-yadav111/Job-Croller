@@ -140,11 +140,23 @@ async def persist_jobs(session: AsyncSession, jobs: list[NormalizedJob]) -> tupl
     return new_ids, len(jobs) - len(new_ids)
 
 
-async def run_hunt(settings: Settings | None = None, *, report: FetchReport | None = None) -> HuntResult:
+async def run_hunt(
+    settings: Settings | None = None, *, report: FetchReport | None = None, trigger: str = "schedule"
+) -> HuntResult:
     from app.core.database import session_scope
+    from app.services import hunt_status
 
     s = settings or default_settings
-    report = report or await fetch_all(s)
+
+    async def on_event(kind: str, *args: Any) -> None:
+        if kind == "plan":
+            await hunt_status.begin_hunt(trigger=trigger, planned_sources=args[0])
+        elif kind in ("ok", "error"):
+            src, board, fetched, err = args
+            await hunt_status.record_source(src, board, fetched=fetched, error=err)
+
+    if report is None:
+        report = await fetch_all(s, on_source_event=on_event)
     async with session_scope() as session:
         new_ids, known = await persist_jobs(session, report.jobs)
     result = HuntResult(
@@ -155,6 +167,28 @@ async def run_hunt(settings: Settings | None = None, *, report: FetchReport | No
         too_old=report.too_old,
         skipped_sources=report.skipped_sources,
         errors=[e.model_dump(mode="json") for e in report.errors],
+    )
+    accepted = [
+        {
+            "title": j.title[:160],
+            "company": j.company_name[:120],
+            "source": j.source.value,
+            "location": (j.location or j.remote_type.value)[:100],
+            "url": j.apply_url or j.source_url,
+        }
+        for j in report.jobs
+    ]
+    await hunt_status.finish_hunt(
+        fetched_total=report.fetched_total,
+        new_jobs=len(new_ids),
+        already_known=known,
+        filtered_out=report.filtered_out,
+        too_old=report.too_old,
+        duplicates_in_batch=report.duplicates_in_batch,
+        skipped_sources=report.skipped_sources,
+        errors=result.errors,
+        accepted=accepted,
+        rejected=report.rejected_samples,
     )
     log.info("Hunt finished: %s", {k: v for k, v in result.as_dict().items() if k != "new_job_ids"})
     return result

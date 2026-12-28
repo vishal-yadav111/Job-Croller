@@ -164,6 +164,96 @@ async def list_tasks(view: Literal["todo", "waiting", "done", "all"] = "todo", j
     }
 
 
+# --------------------------------------------------------------------------------------------------
+# LinkedIn assist: the extension types the next message into a box YOU opened; YOU press Send.
+# Hard daily limit (LINKEDIN_DAILY_LIMIT, default 5) on notes + messages + follow-ups sent.
+# --------------------------------------------------------------------------------------------------
+
+PLACEHOLDER = "{first_name}"
+SEND_STATUS = {"connection_note": "note_sent", "message_after_accept": "messaged", "followup_message": "followup_sent"}
+
+
+def _day_bounds() -> tuple[datetime, datetime]:
+    from zoneinfo import ZoneInfo
+
+    tz = ZoneInfo(settings.timezone)
+    local = datetime.now(tz)
+    start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start.astimezone(timezone.utc), (start + timedelta(days=1)).astimezone(timezone.utc)
+
+
+async def sent_today(session: Any) -> int:
+    start, _ = _day_bounds()
+    total = 0
+    for col in (LinkedInTask.note_sent_at, LinkedInTask.messaged_at, LinkedInTask.followup_sent_at):
+        total += await session.scalar(select(func.count()).where(col >= start)) or 0
+    return total
+
+
+def _today(used: int) -> dict[str, Any]:
+    _, resets = _day_bounds()
+    limit = settings.linkedin_daily_limit
+    return {"limit": limit, "used": used, "left": max(0, limit - used), "resets_at": resets.isoformat()}
+
+
+def fill_text(t: LinkedInTask, field: str, first_name: str | None) -> str:
+    text = getattr(t, field) or ""
+    name = (first_name or "").strip() or ((t.person_name or "").split() or [""])[0]
+    return text.replace(PLACEHOLDER, name) if name else text
+
+
+
+@router.get("/api/linkedin/today")
+async def linkedin_today() -> dict[str, Any]:
+    """Today's LinkedIn messages to send, in order, and how many of today's limit are left."""
+    todo = await list_tasks(view="todo")
+    items = [i for i in todo["items"] if i["next"]["copy"]][:20]
+    async with session_scope() as session:
+        used = await sent_today(session)
+    return {**_today(used), "items": items}
+
+
+class FillIn(BaseModel):
+    first_name: str | None = Field(default=None, max_length=80)
+    person_name: str | None = Field(default=None, max_length=255)
+    profile_url: str | None = Field(default=None, max_length=500)
+
+
+@router.post("/api/linkedin/tasks/{task_id}/fill")
+async def fill_task(task_id: int, body: FillIn | None = None) -> dict[str, Any]:
+    """The text for the extension to type into the box you opened. Refused once today's limit is used."""
+    body = body or FillIn()
+    async with session_scope() as session:
+        row = (
+            await session.execute(
+                select(LinkedInTask, Job, Company).join(Job, Job.id == LinkedInTask.job_id)
+                .join(Company, Company.id == Job.company_id).where(LinkedInTask.id == task_id)
+            )
+        ).first()
+        if row is None:
+            raise HTTPException(404, "task not found")
+        t, job, company = row
+        used = await sent_today(session)
+        today = _today(used)
+        if today["left"] <= 0:
+            raise HTTPException(429, f"Today's LinkedIn limit is used ({today['limit']} of {today['limit']}). "
+                                     "It resets at midnight; change LINKEDIN_DAILY_LIMIT in .env to adjust.")
+        field = next_step(t)["copy"]
+        if not field:
+            raise HTTPException(409, "Nothing to send for this person right now: " + next_step(t)["action"])
+        if body.person_name and body.person_name.strip():
+            t.person_name = body.person_name.strip()[:255]
+        if body.profile_url and _PROFILE_RX.match(body.profile_url.strip()):
+            t.profile_url = body.profile_url.strip()
+        text = fill_text(t, field, body.first_name)
+    return {
+        "task_id": task_id, "field": field, "text": text, "needs_name": PLACEHOLDER in text,
+        "max_chars": settings.linkedin_note_max_chars if field == "connection_note" else None,
+        "status_when_sent": SEND_STATUS[field], "kind": "note" if field == "connection_note" else "message",
+        "today": today,
+    }
+
+
 _PROFILE_RX = re.compile(r"^https://(?:[a-z]{2,3}\.)?linkedin\.com/in/[\w%-]+/?(?:\?.*)?$", re.I)
 
 
@@ -223,5 +313,7 @@ async def update_task(task_id: int, body: TaskUpdate) -> dict[str, Any]:
                 t.status, t.remind_at = S.SUGGESTED, None
                 t.note_sent_at = t.messaged_at = t.followup_sent_at = t.replied_at = None
         out = _row(t, job, company)
+        await session.flush()
+        out["today"] = _today(await sent_today(session))
     await publish_event("linkedin_updated", task_id=task_id, status=out["status"])
     return out

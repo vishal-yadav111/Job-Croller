@@ -862,6 +862,8 @@ class AdzunaConnector(Connector):
         }
         if self.max_days_old:
             params["max_days_old"] = self.max_days_old
+        if board.domain:
+            params["where"] = board.domain
         data = await get_json(self.client, f"https://api.adzuna.com/v1/api/jobs/{self.country}/search/1", params=params)
         jobs = []
         for r in data.get("results", []):
@@ -936,6 +938,520 @@ class JoobleConnector(Connector):
         return jobs
 
 
+class ArbeitnowConnector(Connector):
+    """Arbeitnow free public JSON API (remote & global tech jobs, no API key required)."""
+
+    source = JobSource.ARBEITNOW
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        data = await get_json(self.client, "https://www.arbeitnow.com/api/job-board-api")
+        jobs = []
+        for r in (data or {}).get("data") or []:
+            title = (r.get("title") or "").strip()
+            company = (r.get("company_name") or "").strip()
+            url = (r.get("url") or "").strip()
+            if not title or not company or not url:
+                continue
+            jd = html_to_text(r.get("description"))
+            location = (r.get("location") or "").strip() or None
+            is_remote = bool(r.get("remote"))
+            jobs.append(
+                build_job(
+                    source=self.source,
+                    source_job_id=str(r.get("slug") or url),
+                    source_url=url,
+                    apply_url=url,
+                    company_name=company,
+                    title=title,
+                    jd_text=jd,
+                    location=f"Remote - {location}" if is_remote and location else ("Remote" if is_remote else location),
+                    remote_type=RemoteType.REMOTE if is_remote else detect_remote_type(location, title, jd[:400]),
+                    posted_at=_parse_dt(r.get("created_at")),
+                )
+            )
+        return jobs
+
+
+class WorkingNomadsConnector(Connector):
+    """Working Nomads free public JSON API (remote developer jobs, no API key required)."""
+
+    source = JobSource.WORKING_NOMADS
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        data = await get_json(self.client, "https://www.workingnomads.com/api/exposed_jobs/")
+        rows = data if isinstance(data, list) else []
+        jobs = []
+        for r in rows[:150]:
+            title = (r.get("title") or "").strip()
+            company = (r.get("company_name") or "").strip()
+            url = (r.get("url") or "").strip()
+            if not title or not company or not url:
+                continue
+            location = (r.get("location") or "").strip() or "Remote"
+            jobs.append(
+                build_job(
+                    source=self.source,
+                    source_job_id=url,
+                    source_url=url,
+                    apply_url=url,
+                    company_name=company,
+                    title=title,
+                    jd_text=html_to_text(r.get("description")),
+                    location=location,
+                    remote_type=RemoteType.REMOTE,
+                    department=r.get("category_name") or None,
+                    posted_at=_parse_dt(r.get("pub_date")),
+                )
+            )
+        return jobs
+
+
+class JobicyConnector(Connector):
+    """Jobicy free public JSON API (remote jobs, no API key required). `board.token` is a tag (e.g. dev, python, ai)."""
+
+    source = JobSource.JOBICY
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        data = await get_json(
+            self.client, "https://jobicy.com/api/v2/remote-jobs", params={"count": "50", "tag": board.token}
+        )
+        jobs = []
+        for r in (data or {}).get("jobs") or []:
+            title = html_to_text(r.get("jobTitle"))
+            company = html_to_text(r.get("companyName"))
+            url = (r.get("url") or "").strip()
+            if not title or not company or not url:
+                continue
+            geo = (r.get("jobGeo") or "").strip() or "Remote"
+            sal_min = r.get("annualSalaryMin")
+            sal_max = r.get("annualSalaryMax")
+            jobs.append(
+                build_job(
+                    source=self.source,
+                    source_job_id=str(r.get("id") or url),
+                    source_url=url,
+                    apply_url=url,
+                    company_name=company,
+                    title=title,
+                    jd_text=html_to_text(r.get("jobDescription") or r.get("jobExcerpt")),
+                    location=geo,
+                    remote_type=RemoteType.REMOTE,
+                    employment_type=", ".join(r.get("jobType") or []) or None,
+                    posted_at=_parse_dt(r.get("pubDate")),
+                    salary_min=int(sal_min) if str(sal_min or "").isdigit() else None,
+                    salary_max=int(sal_max) if str(sal_max or "").isdigit() else None,
+                    salary_currency=r.get("salaryCurrency") or None,
+                )
+            )
+        return jobs
+
+
+class RemoteOkConnector(Connector):
+    """RemoteOK free public JSON API (remote tech/AI roles, no API key required)."""
+
+    source = JobSource.REMOTEOK
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        data = await get_json(self.client, "https://remoteok.com/api")
+        rows = data if isinstance(data, list) else []
+        jobs = []
+        for r in rows:
+            if not isinstance(r, dict) or not r.get("position") or not r.get("company"):
+                continue  # first element is RemoteOK's legal metadata dict
+            url = (r.get("apply_url") or r.get("url") or "").strip()
+            if not url:
+                continue
+            if url.startswith("/"):
+                url = f"https://remoteok.com{url}"
+            location = (r.get("location") or "").strip() or "Remote"
+            sal_min = r.get("salary_min")
+            sal_max = r.get("salary_max")
+            jobs.append(
+                build_job(
+                    source=self.source,
+                    source_job_id=str(r.get("id") or url),
+                    source_url=(r.get("url") or url),
+                    apply_url=url,
+                    company_name=str(r["company"]).strip(),
+                    title=str(r["position"]).strip(),
+                    jd_text=html_to_text(r.get("description") or ""),
+                    location=location,
+                    remote_type=RemoteType.REMOTE,
+                    posted_at=_parse_dt(r.get("date") or r.get("epoch")),
+                    salary_min=int(sal_min) if str(sal_min or "").isdigit() and int(sal_min) > 0 else None,
+                    salary_max=int(sal_max) if str(sal_max or "").isdigit() and int(sal_max) > 0 else None,
+                    salary_currency="USD" if (sal_min or sal_max) else None,
+                )
+            )
+        return jobs
+
+
+class HimalayasConnector(Connector):
+    """Himalayas free public JSON API (structured remote jobs, no API key required)."""
+
+    source = JobSource.HIMALAYAS
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        data = await get_json(self.client, "https://himalayas.app/jobs/api", params={"limit": "50"})
+        jobs = []
+        for r in (data or {}).get("jobs") or []:
+            title = (r.get("title") or "").strip()
+            company = (r.get("companyName") or "").strip()
+            url = (r.get("applicationLink") or r.get("guid") or "").strip()
+            if not title or not company or not url:
+                continue
+            restrictions = r.get("locationRestrictions") or []
+            location = ", ".join(str(x) for x in restrictions if x) or "Remote Worldwide"
+            sal_min = r.get("minSalary")
+            sal_max = r.get("maxSalary")
+            jobs.append(
+                build_job(
+                    source=self.source,
+                    source_job_id=str(r.get("guid") or url),
+                    source_url=url,
+                    apply_url=url,
+                    company_name=company,
+                    title=title,
+                    jd_text=html_to_text(r.get("description") or r.get("excerpt") or ""),
+                    location=location,
+                    remote_type=RemoteType.REMOTE,
+                    employment_type=r.get("employmentType") or None,
+                    posted_at=_parse_dt(r.get("pubDate")),
+                    salary_min=int(sal_min) if isinstance(sal_min, (int, float)) and sal_min > 0 else None,
+                    salary_max=int(sal_max) if isinstance(sal_max, (int, float)) and sal_max > 0 else None,
+                    salary_currency=r.get("currency") or None,
+                )
+            )
+        return jobs
+
+
+class TheMuseConnector(Connector):
+    """The Muse official public JSON API (no API key required). `board.token` is a category name."""
+
+    source = JobSource.THE_MUSE
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        jobs = []
+        for page in (1, 2):
+            data = await get_json(
+                self.client,
+                "https://www.themuse.com/api/public/jobs",
+                params={"category": board.token, "page": str(page)},
+            )
+            results = (data or {}).get("results") or []
+            if not results:
+                break
+            for r in results:
+                title = (r.get("name") or "").strip()
+                company = ((r.get("company") or {}).get("name") or "").strip()
+                url = ((r.get("refs") or {}).get("landing_page") or "").strip()
+                if not title or not company or not url:
+                    continue
+                locs = [loc.get("name") for loc in (r.get("locations") or []) if loc.get("name")]
+                location = " / ".join(locs) or None
+                jd = html_to_text(r.get("contents") or "")
+                jobs.append(
+                    build_job(
+                        source=self.source,
+                        source_job_id=str(r.get("id") or url),
+                        source_url=url,
+                        apply_url=url,
+                        company_name=company,
+                        title=title,
+                        jd_text=jd,
+                        location=location,
+                        remote_type=detect_remote_type(location, title, jd[:400]),
+                        posted_at=_parse_dt(r.get("publication_date")),
+                    )
+                )
+        return jobs
+
+
+class SmartRecruitersConnector(Connector):
+    """SmartRecruiters official public Postings API (no API key required). `board.token` is the company slug."""
+
+    source = JobSource.SMARTRECRUITERS
+
+    def __init__(self, client: httpx.AsyncClient, *, country: str | None = None) -> None:
+        super().__init__(client)
+        self.country = (country or "").strip().lower() or None  # big employers post worldwide: keep one country
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        postings: list[dict[str, Any]] = []
+        for offset in (0, 100, 200):  # large employers (Bosch: 500+ in India) need a few pages
+            params = {"limit": "100", "offset": str(offset)}
+            if self.country:
+                params["country"] = self.country
+            data = await get_json(
+                self.client,
+                f"https://api.smartrecruiters.com/v1/companies/{board.token}/postings",
+                params=params,
+            )
+            page = (data or {}).get("content") or []
+            postings += page
+            if len(page) < 100 or len(postings) >= int((data or {}).get("totalFound") or 0):
+                break
+        jobs = []
+        for r in postings:
+            title = (r.get("name") or "").strip()
+            pid = r.get("id")
+            if not title or not pid:
+                continue
+            company = ((r.get("company") or {}).get("name") or board.token).strip()
+            loc_obj = r.get("location") or {}
+            location = ", ".join(x for x in (loc_obj.get("city"), loc_obj.get("region"), loc_obj.get("country")) if x) or None
+            is_remote = bool(loc_obj.get("remote"))
+            url = f"https://jobs.smartrecruiters.com/{board.token}/{pid}"
+            dept = ((r.get("department") or {}).get("label") or "").strip() or None
+            jobs.append(
+                build_job(
+                    source=self.source,
+                    source_job_id=str(pid),
+                    source_url=url,
+                    apply_url=url,
+                    company_name=company,
+                    company_domain=board.domain,
+                    title=title,
+                    jd_text=f"{title} at {company}" + (f" ({location})" if location else "") + (f" — {dept}" if dept else ""),
+                    location=f"Remote - {location}" if is_remote and location else ("Remote" if is_remote else location),
+                    remote_type=RemoteType.REMOTE if is_remote else detect_remote_type(location, title),
+                    department=dept,
+                    employment_type=((r.get("typeOfEmployment") or {}).get("label") or None),
+                    posted_at=_parse_dt(r.get("releasedDate")),
+                )
+            )
+        return jobs
+
+
+class RecruiteeConnector(Connector):
+    """Recruitee official public Offers API (no API key required). `board.token` is the company subdomain."""
+
+    source = JobSource.RECRUITEE
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        data = await get_json(self.client, f"https://{board.token}.recruitee.com/api/offers")
+        jobs = []
+        for r in (data or {}).get("offers") or []:
+            title = (r.get("title") or "").strip()
+            url = (r.get("careers_url") or r.get("careers_apply_url") or "").strip()
+            if not title or not url:
+                continue
+            company = (r.get("company_name") or board.token).strip()
+            location = (r.get("location") or "").strip() or None
+            is_remote = bool(r.get("remote"))
+            jd = html_to_text((r.get("description") or "") + "\n\n" + (r.get("requirements") or ""))
+            jobs.append(
+                build_job(
+                    source=self.source,
+                    source_job_id=str(r.get("id") or url),
+                    source_url=url,
+                    apply_url=r.get("careers_apply_url") or url,
+                    company_name=company,
+                    company_domain=board.domain,
+                    title=title,
+                    jd_text=jd,
+                    location=f"Remote - {location}" if is_remote and location else ("Remote" if is_remote else location),
+                    remote_type=RemoteType.REMOTE if is_remote else detect_remote_type(location, title, jd[:400]),
+                    department=(r.get("department") or None),
+                    employment_type=(r.get("employment_type_code") or None),
+                    posted_at=_parse_dt(r.get("published_at") or r.get("created_at")),
+                )
+            )
+        return jobs
+
+
+class _FeedConnector(Connector):
+    """Shared fetch for sources that publish one public RSS / Atom feed."""
+
+    FEED = ""
+
+    async def _entries(self, board: BoardSpec) -> list[Any]:
+        url = board.token if board.token.startswith("http") else self.FEED
+        resp = await self.client.get(url, headers={"Accept": "application/rss+xml, application/atom+xml, application/xml, */*"})
+        if resp.status_code == 404:
+            raise SourceNotFound(url)
+        resp.raise_for_status()
+        return list(feedparser.parse(resp.content).entries)
+
+    @staticmethod
+    def _published(e: Any) -> datetime | None:
+        published = e.get("published_parsed") or e.get("updated_parsed")
+        return datetime(*published[:6], tzinfo=timezone.utc) if published else None
+
+
+class HasjobConnector(_FeedConnector):
+    """Hasjob (hasjob.co, run by HasGeek): Indian tech startups post jobs there. Public Atom feed.
+    The employer is the bold name at the top of each entry: <strong><a href="site">Company</a></strong>."""
+
+    source = JobSource.HASJOB
+    FEED = "https://hasjob.co/feed"
+    _COMPANY_RX = re.compile(
+        r"<strong>\s*(?:<a[^>]*?href=\"(?P<href>[^\"]*)\"[^>]*>)?\s*(?P<name>[^<]+?)\s*(?:</a>)?\s*</strong>", re.I
+    )
+    _NO_SITE = re.compile(r"nowebsiteyet|example\.com|hasjob\.co", re.I)
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        jobs = []
+        for e in await self._entries(board):
+            title, link = (e.get("title") or "").strip(), e.get("link")
+            summary = e.get("summary") or e.get("description") or ""
+            m = self._COMPANY_RX.search(summary)
+            if not title or not link or not m:
+                continue
+            company = html.unescape(m.group("name")).strip()
+            host = (urlparse(m.group("href") or "").hostname or "").lower().removeprefix("www.")
+            location = (e.get("location") or "").strip() or None
+            jd = html_to_text(summary)
+            jobs.append(
+                build_job(
+                    source=self.source,
+                    source_job_id=e.get("id") or link,
+                    source_url=link,
+                    apply_url=link,
+                    company_name=company,
+                    company_domain=host if host and not self._NO_SITE.search(host) else None,
+                    title=title,
+                    jd_text=jd,
+                    location=location,
+                    remote_type=detect_remote_type(location, title, jd[:600]),
+                    posted_at=self._published(e),
+                )
+            )
+        return jobs
+
+
+class PythonJobsConnector(_FeedConnector):
+    """The official Python.org job board (python.org/jobs). Public RSS feed: titles are 'Role, Company'
+    and the first line of each description is the location. The feed carries no dates."""
+
+    source = JobSource.PYTHON_JOBS
+    FEED = "https://www.python.org/jobs/feed/rss/"
+    _POSTED_RX = re.compile(r'Posted\s*(?:<[^>]+>\s*)*?<time[^>]*datetime="([^"]+)"', re.I | re.S)
+
+    async def _posted_dates(self, links: list[str]) -> dict[str, datetime | None | bool]:
+        """The feed has no dates, so read 'Posted <time datetime=...>' from each job page (about 20 small
+        pages, a few at a time), so the 7-day age rule applies to these jobs too. False = page gone (404):
+        the job was taken down but is still in the feed."""
+        sem = asyncio.Semaphore(4)
+
+        async def one(link: str) -> tuple[str, datetime | None | bool]:
+            async with sem:
+                try:
+                    resp = await self.client.get(link, headers={"Accept": "text/html"})
+                    if resp.status_code in (404, 410):
+                        return link, False
+                    m = self._POSTED_RX.search(resp.text) if resp.status_code == 200 else None
+                    return link, _parse_dt(m.group(1)) if m else None
+                except httpx.HTTPError:
+                    return link, None
+
+        return dict(await asyncio.gather(*(one(link) for link in links)))
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        jobs = []
+        entries = await self._entries(board)
+        dates = await self._posted_dates([e.get("link") for e in entries if e.get("link")])
+        for e in entries:
+            raw, link = (e.get("title") or "").strip(), e.get("link")
+            title, sep, company = raw.rpartition(", ")
+            if not link or not sep or not title.strip() or not company.strip() or dates.get(link) is False:
+                continue
+            posted = dates.get(link)
+            summary = e.get("summary") or e.get("description") or ""
+            first, _, rest = summary.partition("\n")
+            location = html_to_text(first).strip() or None
+            jd = html_to_text(rest or summary)
+            jobs.append(
+                build_job(
+                    source=self.source,
+                    source_job_id=link,
+                    source_url=link,
+                    apply_url=link,
+                    company_name=company.strip(),
+                    title=title.strip(),
+                    jd_text=jd,
+                    location=location,
+                    remote_type=detect_remote_type(location, title, jd[:600]),
+                    posted_at=self._published(e) or (posted if isinstance(posted, datetime) else None),
+                )
+            )
+        return jobs
+
+
+class HNJobsConnector(Connector):
+    """Job posts on Hacker News (news.ycombinator.com/jobs), mostly Y Combinator startups, read through the
+    official HN Firebase API. Titles look like 'Acme (YC S21) Is Hiring a Founding Full-Stack Engineer (Remote)'."""
+
+    source = JobSource.HN_JOBS
+    API = "https://hacker-news.firebaseio.com/v0"
+    _TITLE_RX = re.compile(r"^(?P<company>.+?)\s*(?:\(\s*YC[^)]*\))?\s+(?:is|are)\s+hiring\b[\s:,\-–]*(?P<rest>.*)$", re.I)
+    _LOC_RX = re.compile(r"\s+in\s+(?P<loc>[A-Z][\w .,'/-]*?)\s*$")
+
+    def __init__(self, client: httpx.AsyncClient, *, limit: int = 60) -> None:
+        super().__init__(client)
+        self.limit = limit
+
+    @classmethod
+    def parse_title(cls, raw: str) -> tuple[str, str, str | None] | None:
+        """(company, role, location) from an HN job title; role is '' when the title names none."""
+        m = cls._TITLE_RX.match(raw.strip())
+        if not m:
+            return None
+        company, rest = m.group("company").strip(" -–|"), m.group("rest").strip()
+        location = None
+        paren = re.search(r"\(([^)]*)\)\s*$", rest)
+        if paren:
+            location, rest = paren.group(1).strip(), rest[: paren.start()].strip()
+        lm = cls._LOC_RX.search(" " + rest)
+        if lm:
+            location = location or lm.group("loc").strip(" ,")
+            rest = (" " + rest)[: lm.start()].strip()
+        role = re.sub(r"^(?:an?|our|the)\s+", "", rest, flags=re.I).strip(" ,.-–")
+        return company, role, location
+
+    async def fetch(self, board: BoardSpec) -> list[NormalizedJob]:
+        ids = (await get_json(self.client, f"{self.API}/jobstories.json") or [])[: self.limit]
+        sem = asyncio.Semaphore(8)
+
+        async def item(item_id: int) -> dict[str, Any] | None:
+            async with sem:
+                try:
+                    return await get_json(self.client, f"{self.API}/item/{item_id}.json")
+                except Exception:  # one missing item never sinks the source
+                    return None
+
+        jobs = []
+        for it in await asyncio.gather(*(item(i) for i in ids)):
+            if not it or it.get("type") != "job" or it.get("dead") or it.get("deleted"):
+                continue
+            raw = html.unescape(it.get("title") or "").strip()
+            parsed = self.parse_title(raw)
+            if not parsed:
+                continue
+            company, role, location = parsed
+            hn_url = f"https://news.ycombinator.com/item?id={it['id']}"
+            url = it.get("url") or hn_url
+            host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+            text = html_to_text(it.get("text"))
+            jd = f"{raw}\n\n{text}".strip()
+            jobs.append(
+                build_job(
+                    source=self.source,
+                    source_job_id=str(it["id"]),
+                    source_url=hn_url,
+                    apply_url=url,
+                    company_name=company,
+                    company_domain=host if host and not HackerNewsConnector._NOT_COMPANY_HOSTS.search(host) else None,
+                    title=role or raw,
+                    jd_text=jd,
+                    location=location,
+                    remote_type=detect_remote_type(location, raw, text[:600]),
+                    posted_at=_parse_dt(it.get("time")),
+                )
+            )
+        return jobs
+
+
 class JSearchConnector(Connector):
     """JSearch on RapidAPI (free tier): Google-for-Jobs data, i.e. listings from LinkedIn, Indeed, Glassdoor and
     company career pages, with the direct apply links. `board.token` is the query."""
@@ -995,23 +1511,23 @@ class JSearchConnector(Connector):
 # Aggregation
 # --------------------------------------------------------------------------------------------------
 
-# Searches for the query-based sources (Google Jobs, Adzuna): your role families in the Python / MERN domains.
+# Searches for the query-based sources (Google Jobs, Adzuna, Jooble): AI/GenAI first, then Python / MERN.
 ROLE_SEARCH_QUERIES: tuple[str, ...] = (
+    "ai engineer",
+    "generative ai engineer",
+    "llm engineer",
+    "machine learning engineer",
     "full stack developer",
-    "mern stack developer",
     "python developer",
     "backend developer node.js",
     "frontend developer react",
-    "ai engineer",
-    "machine learning engineer",
-    "generative ai engineer",
 )
-# Google Jobs uses a monthly search quota, so it gets the four broadest searches.
+# Google Jobs / JSearch use a monthly search quota, so the AI / GenAI searches come first.
 DEFAULT_SEARCH_QUERIES: tuple[tuple[str, str], ...] = (
-    ("full stack developer mern python", "India"),
     ("ai engineer generative ai llm", "India"),
+    ("ai agents python langchain rag", "India"),
+    ("full stack developer mern python", "India"),
     ("backend developer python node.js", "India"),
-    ("frontend developer react next.js", "India"),
 )
 
 
@@ -1048,27 +1564,47 @@ async def fetch_all(
     concurrency: int = 6,
     client: httpx.AsyncClient | None = None,
     throttle: bool = True,
+    on_source_event: Any = None,
 ) -> FetchReport:
     """Poll every configured board, feed and search query. One failing source never sinks the run."""
     s = settings or default_settings
     own_client = client is None
     http = client or make_http_client(s)
 
+    from app.services.board_catalog import load_discovered_boards
+
+    extra = load_discovered_boards()
     plan: list[tuple[Connector, BoardSpec]] = []
-    for connector_cls, entries in (
-        (GreenhouseConnector, s.greenhouse_boards),
-        (LeverConnector, s.lever_boards),
-        (AshbyConnector, s.ashby_boards),
-        (WorkableConnector, s.workable_boards),
-        (RSSConnector, s.rss_feeds),
+    for connector_cls, entries, extra_key in (
+        (GreenhouseConnector, s.greenhouse_boards, "greenhouse"),
+        (LeverConnector, s.lever_boards, "lever"),
+        (AshbyConnector, s.ashby_boards, "ashby"),
+        (WorkableConnector, s.workable_boards, "workable"),
+        (SmartRecruitersConnector, s.smartrecruiters_boards, None),
+        (RecruiteeConnector, s.recruitee_boards, None),
+        (RSSConnector, s.rss_feeds, None),
     ):
-        connector = connector_cls(http)
-        plan.extend((connector, BoardSpec.parse(e) if connector_cls is not RSSConnector else BoardSpec(e)) for e in entries)
+        connector = (
+            SmartRecruitersConnector(http, country=s.smartrecruiters_country)
+            if connector_cls is SmartRecruitersConnector
+            else connector_cls(http)
+        )
+        merged = list(dict.fromkeys([*entries, *(extra.get(extra_key, []) if extra_key else [])]))
+        plan.extend((connector, BoardSpec.parse(e) if connector_cls is not RSSConnector else BoardSpec(e)) for e in merged)
     report = FetchReport()
     # Quota-limited sources run at most once per interval (hours), tracked in Redis across runs and workers.
     intervals = {
         JobSource.SERPAPI: s.serpapi_interval_hours,
         JobSource.REMOTIVE: 6,
+        JobSource.ARBEITNOW: 6,
+        JobSource.WORKING_NOMADS: 6,
+        JobSource.JOBICY: 6,
+        JobSource.REMOTEOK: 6,
+        JobSource.HIMALAYAS: 6,
+        JobSource.THE_MUSE: 6,
+        JobSource.HASJOB: 6,
+        JobSource.PYTHON_JOBS: 12,
+        JobSource.HN_JOBS: 6,
         JobSource.ADZUNA: 12,
         JobSource.JOOBLE: s.jooble_interval_hours,
         JobSource.JSEARCH: s.jsearch_interval_hours,
@@ -1084,6 +1620,25 @@ async def fetch_all(
     if s.remotive_categories and due[JobSource.REMOTIVE]:
         remotive = RemotiveConnector(http)
         plan.extend((remotive, BoardSpec(cat)) for cat in s.remotive_categories)
+    if s.arbeitnow_enabled and due[JobSource.ARBEITNOW]:
+        plan.append((ArbeitnowConnector(http), BoardSpec("global")))
+    if s.working_nomads_enabled and due[JobSource.WORKING_NOMADS]:
+        plan.append((WorkingNomadsConnector(http), BoardSpec("remote-dev")))
+    if s.jobicy_tags and due[JobSource.JOBICY]:
+        jobicy = JobicyConnector(http)
+        plan.extend((jobicy, BoardSpec(tag)) for tag in s.jobicy_tags)
+    if s.remoteok_enabled and due[JobSource.REMOTEOK]:
+        plan.append((RemoteOkConnector(http), BoardSpec("remote")))
+    if s.himalayas_enabled and due[JobSource.HIMALAYAS]:
+        plan.append((HimalayasConnector(http), BoardSpec("remote")))
+    if s.the_muse_enabled and due[JobSource.THE_MUSE]:
+        plan.append((TheMuseConnector(http), BoardSpec("Software Engineering")))
+    if s.hasjob_enabled and due[JobSource.HASJOB]:
+        plan.append((HasjobConnector(http), BoardSpec(HasjobConnector.FEED)))
+    if s.python_jobs_enabled and due[JobSource.PYTHON_JOBS]:
+        plan.append((PythonJobsConnector(http), BoardSpec(PythonJobsConnector.FEED)))
+    if s.hn_jobs_enabled and due[JobSource.HN_JOBS]:
+        plan.append((HNJobsConnector(http), BoardSpec("jobstories")))
     if s.hn_whos_hiring:
         plan.append((HackerNewsConnector(http, exclude_senior=s.exclude_senior_titles), BoardSpec("whoishiring")))
     if s.adzuna_app_id and s.adzuna_app_key and due[JobSource.ADZUNA]:
@@ -1091,13 +1646,21 @@ async def fetch_all(
             http, s.adzuna_app_id, s.adzuna_app_key.get_secret_value(), s.adzuna_country, s.max_job_age_days
         )
         plan.extend((adzuna, BoardSpec(q)) for q in ROLE_SEARCH_QUERIES)
+        if s.adzuna_country.lower() == "in":
+            for city in s.target_cities:
+                plan.append((adzuna, BoardSpec("software developer python node react ai", city)))
     if s.jooble_api_key and due[JobSource.JOOBLE]:
         jooble = JoobleConnector(http, s.jooble_api_key.get_secret_value(), s.max_job_age_days)
         plan.extend((jooble, BoardSpec(q, s.jooble_location)) for q in ROLE_SEARCH_QUERIES)
+        for city in s.target_cities:
+            plan.append((jooble, BoardSpec("software developer OR full stack OR ai engineer OR python", city)))
     if s.jsearch_api_key and due[JobSource.JSEARCH]:
         jsearch = JSearchConnector(http, s.jsearch_api_key.get_secret_value(), s.jsearch_country, s.max_job_age_days)
         # Free tier is ~200 requests/month: the four broad searches once a day stay well inside it.
         plan.extend((jsearch, BoardSpec(f"{q} in {loc}")) for q, loc in DEFAULT_SEARCH_QUERIES)
+
+    if on_source_event is not None:
+        await on_source_event("plan", [(c.source.value, b.token) for c, b in plan])
 
     sem = asyncio.Semaphore(concurrency)
     succeeded: set[JobSource] = set()
@@ -1107,11 +1670,16 @@ async def fetch_all(
             try:
                 jobs = await connector.fetch(board)
                 succeeded.add(connector.source)
+                if on_source_event is not None:
+                    await on_source_event("ok", connector.source.value, board.token, len(jobs), None)
                 return jobs
             except Exception as exc:  # isolate: record and continue
                 label = "query" if isinstance(connector, (SerpApiJobsConnector, JoobleConnector, JSearchConnector, AdzunaConnector)) else "board"
                 log.warning("%s %s %r failed: %s", connector.source.value, label, board.token, exc)
-                report.errors.append(BoardError(source=connector.source, board=board.token, error=str(exc)[:500]))
+                err_text = str(exc)[:500]
+                report.errors.append(BoardError(source=connector.source, board=board.token, error=err_text))
+                if on_source_event is not None:
+                    await on_source_event("error", connector.source.value, board.token, 0, err_text)
                 return []
 
     try:
@@ -1127,13 +1695,37 @@ async def fetch_all(
 
     cutoff = datetime.now(timezone.utc) - timedelta(days=s.max_job_age_days) if s.max_job_age_days else None
     seen: set[str] = set()
+    max_samples = 80
     for job in (j for batch in batches for j in batch):
         report.fetched_total += 1
         if role_filter and not is_target_role(job.title, exclude_senior=s.exclude_senior_titles):
             report.filtered_out += 1
+            if len(report.rejected_samples) < max_samples:
+                reason = (
+                    "Senior/Lead title excluded"
+                    if s.exclude_senior_titles and SENIOR_TITLE.search(job.title)
+                    else "Outside target roles / stack"
+                )
+                report.rejected_samples.append({
+                    "title": job.title[:160],
+                    "company": job.company_name[:120],
+                    "source": job.source.value,
+                    "location": (job.location or "")[:100],
+                    "stage": "role_filter",
+                    "reason": reason,
+                })
             continue
         if cutoff and job.posted_at and job.posted_at < cutoff:
             report.too_old += 1
+            if len(report.rejected_samples) < max_samples:
+                report.rejected_samples.append({
+                    "title": job.title[:160],
+                    "company": job.company_name[:120],
+                    "source": job.source.value,
+                    "location": (job.location or "")[:100],
+                    "stage": "age_filter",
+                    "reason": f"Older than {s.max_job_age_days} days",
+                })
             continue
         if job.dedup_hash in seen:
             report.duplicates_in_batch += 1

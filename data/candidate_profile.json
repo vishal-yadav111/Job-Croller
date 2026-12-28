@@ -24,12 +24,12 @@
     ]
   },
   "target_roles": [
-    "Full Stack Engineer (MERN / Python)",
-    "Backend Engineer (Node.js / Express / Python FastAPI)",
-    "Frontend Engineer (React / Next.js)",
     "AI Engineer",
     "GenAI / LLM Application Engineer",
     "Machine Learning Engineer",
+    "Full Stack Engineer (MERN / Python)",
+    "Backend Engineer (Node.js / Express / Python FastAPI)",
+    "Frontend Engineer (React / Next.js)",
     "Software Engineer II"
   ],
   "skills": {
@@ -100,8 +100,8 @@
     },
     {
       "slug": "enterprise-asset-intelligence",
-      "name": "Enterprise Asset Intelligence Platform",
-      "summary": "Asset intelligence platform supporting Lenovo, Dell and Flipkart workflows; reduced SQL Server load by 70%.",
+      "name": "Gadget IQ",
+      "summary": "Gadget IQ: asset intelligence platform supporting Lenovo, Dell and Flipkart workflows; reduced SQL Server load by 70%.",
       "tech_stack": [
         "Node.js",
         "SQL Server",

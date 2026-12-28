@@ -64,6 +64,39 @@
 
   let filled = 0;
   let needsReview = 0;
+  let resumeAttached = false;
+
+  // Attach the resume (tailored for this job when you made one) to the form's resume field. Filling a file
+  // field is still just filling: you see it, can remove it, and you click Submit yourself.
+  const resumeFile = (() => {
+    const r = payload.resume;
+    if (!r || !r.base64) return null;
+    try {
+      const bytes = Uint8Array.from(atob(r.base64), (ch) => ch.charCodeAt(0));
+      return new File([bytes], r.name || "resume.pdf", { type: r.type || "application/pdf" });
+    } catch {
+      return null;
+    }
+  })();
+  const fileInputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((el) => !el.disabled);
+  const isResumeField = (el) => /resume|\bcv\b|curriculum/.test(hintFor(el)) && !/cover|photo|picture|avatar|transcript/.test(hintFor(el));
+  const resumeTarget = fileInputs.find(isResumeField) ||
+    (fileInputs.length === 1 && !/cover|photo|picture|avatar|transcript/.test(hintFor(fileInputs[0])) ? fileInputs[0] : null);
+  if (resumeFile && resumeTarget && !(resumeTarget.files && resumeTarget.files.length)) {
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(resumeFile);
+      resumeTarget.files = dt.files;
+      resumeTarget.dispatchEvent(new Event("input", { bubbles: true }));
+      resumeTarget.dispatchEvent(new Event("change", { bubbles: true }));
+      resumeTarget.style.outline = "2px solid #16a34a";
+      resumeTarget.style.outlineOffset = "1px";
+      resumeAttached = true;
+      filled += 1;
+    } catch {
+      resumeAttached = false;
+    }
+  }
 
   const controls = Array.from(document.querySelectorAll("input, textarea")).filter((el) => {
     if (el.disabled || el.readOnly) return false;
@@ -75,6 +108,7 @@
   for (const el of controls) {
     const type = (el.getAttribute("type") || "text").toLowerCase();
     if (type === "file") {
+      if (el === resumeTarget && resumeAttached) continue;
       if (el.required) {
         el.style.outline = "2px dashed #d97706";
         needsReview += 1;
@@ -112,7 +146,9 @@
     "padding:10px 14px;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.22);" +
     "font:13px/1.4 -apple-system,Segoe UI,Roboto,sans-serif;max-width:320px;display:flex;gap:10px;align-items:flex-start;";
   const msg = document.createElement("div");
-  msg.textContent = `JobPilot filled ${filled} field(s)` + (needsReview ? `, ${needsReview} required field(s) need you` : "") + ". Review everything, attach your resume if needed, and click Submit yourself.";
+  msg.textContent = `JobPilot filled ${filled} field(s)` + (resumeAttached ? ` including your resume (${resumeFile.name})` : "") +
+    (needsReview ? `, ${needsReview} required field(s) need you` : "") +
+    (resumeAttached ? ". Review everything" : ". Review everything, attach your resume if needed,") + " and click Submit yourself.";
   const close = document.createElement("button");
   close.textContent = "×";
   close.style.cssText = "background:none;border:0;color:#cbd5e1;font-size:18px;cursor:pointer;line-height:1;";
@@ -120,5 +156,5 @@
   banner.append(msg, close);
   document.body.appendChild(banner);
 
-  return { filled, needsReview };
+  return { filled, needsReview, resumeAttached };
 })();

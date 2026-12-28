@@ -1,4 +1,4 @@
-"""Find a real person to email at a company: Hunter.io, Apollo.io and an MX sanity check.
+"""Find a real person to email at a company: Hunter.io, Apollo.io, GetProspect and an MX sanity check.
 
 Preference order (a real person always beats a role inbox):
   small companies (<= 50 people): CTO / founder > engineering manager > tech lead > technical recruiter
@@ -12,6 +12,9 @@ Credit notes
     seniority/department filters, so we search unfiltered (type=personal) and filter locally.
   * Apollo people search is free but returns no emails; each `people/match` enrichment costs a credit, so
     only the top `max_enrich` candidates are enriched.
+  * GetProspect people search (filtered by company domain) is free and returns names, titles and LinkedIn;
+    revealing an email via the Email Finder costs 1 credit per VALID email (not_found is free), so only the
+    best GETPROSPECT_MAX_EMAILS people by role are revealed. Official API only: api.getprospect.com/v2.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ log = logging.getLogger(__name__)
 
 HUNTER_BASE = "https://api.hunter.io/v2"
 APOLLO_BASE = "https://api.apollo.io/api/v1"
+GETPROSPECT_BASE = "https://api.getprospect.com/v2"
 
 NEVER_CONTACT_LOCAL = re.compile(
     r"^(?:no-?reply|do-?not-?reply|donotreply|mailer-daemon|postmaster|abuse|privacy|legal|security|"
@@ -50,13 +54,17 @@ _TITLE_RULES: tuple[tuple[re.Pattern[str], ContactType], ...] = (
     (re.compile(r"engineering manager|manager,? (?:software )?engineering|head of (?:engineering|technology|product engineering)|"
                 r"vp,? (?:of )?engineering|vice president,? engineering|director,? (?:of )?engineering|"
                 r"engineering director|hiring manager", re.I), ContactType.HIRING_MANAGER),
-    (re.compile(r"tech(?:nical)? lead|lead (?:software )?(?:engineer|developer)|staff engineer|principal engineer|"
+    (re.compile(r"tech(?:nical)? lead|engineering lead|lead (?:software )?(?:engineer|developer)|staff engineer|principal engineer|"
                 r"\barchitect\b|team lead", re.I), ContactType.ENGINEERING_LEAD),
     (re.compile(r"(?:technical|tech|engineering|it) (?:recruit|talent)|talent acquisition.*(?:tech|engineer)", re.I),
      ContactType.TECHNICAL_RECRUITER),
     (re.compile(r"recruit|talent acquisition|talent partner|\bhr\b|human resources|people (?:ops|partner)", re.I),
      ContactType.RECRUITER),
     (re.compile(r"\bfounder\b|co-founder|\bceo\b", re.I), ContactType.CTO),  # small-company decision makers
+    # Engineers on the team: they can refer you. Last, so managers / recruiters above always win.
+    (re.compile(r"(?:software|backend|back-end|frontend|front-end|full[- ]?stack|ml|machine learning|ai|data|platform|"
+                r"devops|cloud|web|mobile|python|java|node|react)\s*(?:engineer|developer)|\bsde\b|\bswe\b|"
+                r"\bmember of technical staff\b|\bdeveloper\b", re.I), ContactType.PEER_ENGINEER),
 )
 
 _PRIORITY_SMALL = {
@@ -65,6 +73,7 @@ _PRIORITY_SMALL = {
     ContactType.ENGINEERING_LEAD: 80,
     ContactType.TECHNICAL_RECRUITER: 70,
     ContactType.RECRUITER: 50,
+    ContactType.PEER_ENGINEER: 30,
     ContactType.GENERIC_INBOX: 10,
 }
 _PRIORITY_LARGE = {
@@ -73,6 +82,7 @@ _PRIORITY_LARGE = {
     ContactType.TECHNICAL_RECRUITER: 85,
     ContactType.CTO: 70,
     ContactType.RECRUITER: 60,
+    ContactType.PEER_ENGINEER: 40,
     ContactType.GENERIC_INBOX: 10,
 }
 _VERIFICATION_BONUS = {
@@ -96,6 +106,12 @@ _APOLLO_STATUS = {
     "unverified": VerificationStatus.UNVERIFIED,
     "unavailable": VerificationStatus.INVALID,
 }
+
+GETPROSPECT_TITLES = (
+    "engineering manager", "head of engineering", "vp engineering", "director of engineering", "cto",
+    "chief technology", "founder", "tech lead", "technical recruiter", "talent acquisition", "recruiter",
+    "software engineer", "developer",
+)
 
 APOLLO_TITLES = (
     "engineering manager",
@@ -328,6 +344,142 @@ class EnrichmentService:
             )
         return out
 
+    # --- GetProspect --------------------------------------------------------------------------------
+
+    def _gp_headers(self) -> dict[str, str]:
+        assert self.settings.getprospect_api_key is not None
+        return {"x-api-key": self.settings.getprospect_api_key.get_secret_value(), "Content-Type": "application/json"}
+
+    @staticmethod
+    def _gp_people(payload: Any) -> list[dict[str, Any]]:
+        data = (payload or {}).get("data", payload)
+        if isinstance(data, dict):
+            data = data.get("people") or data.get("items") or data.get("results") or []
+        return [p for p in data if isinstance(p, dict)] if isinstance(data, list) else []
+
+    async def getprospect_search(
+        self, client: httpx.AsyncClient, domain: str, *, max_reveal: int
+    ) -> list[ContactCandidate]:
+        """People at `domain` (free search), then reveal emails for the best few by role (1 credit each)."""
+        base_filters: dict[str, Any] = {"company": {"domain": {"include": [domain]}}}
+        body = {
+            "filters": {**base_filters, "person_job_title": {"include": list(GETPROSPECT_TITLES), "match_mode": "CONTAINS"}},
+            "page": 1,
+            "per_page": 25,
+        }
+        resp = await client.post(f"{GETPROSPECT_BASE}/people/search", json=body, headers=self._gp_headers(), timeout=60)
+        if resp.status_code == 400:  # filter shape not accepted: plain company search, filter titles locally
+            resp = await client.post(
+                f"{GETPROSPECT_BASE}/people/search", json={"filters": base_filters, "page": 1, "per_page": 25},
+                headers=self._gp_headers(), timeout=60,
+            )
+        resp.raise_for_status()
+        people = []
+        for p in self._gp_people(resp.json()):
+            pos = p.get("primary_position") or {}
+            title = pos.get("job_title") or pos.get("normalized_job_title") or p.get("job_title") or p.get("title")
+            contact_type = classify_title(title)
+            if contact_type is None:
+                continue
+            people.append((p, title, contact_type))
+        people.sort(key=lambda x: _PRIORITY_LARGE[x[2]], reverse=True)
+
+        out: list[ContactCandidate] = []
+        revealed = 0
+        for p, title, contact_type in people:
+            first, last = p.get("first_name"), p.get("last_name")
+            full = p.get("full_name") or " ".join(x for x in (first, last) if x) or None
+            email_obj = p.get("email") if isinstance(p.get("email"), dict) else {}
+            email = email_obj.get("address") if email_obj.get("revealed", True) else None
+            status = str(email_obj.get("status") or "").lower()
+            if not email and revealed < max_reveal and (full or (first and last)):
+                revealed += 1
+                find = {"data": {"domain": domain, **({"first_name": first, "last_name": last} if first and last else {"full_name": full})}}
+                r = await client.post(f"{GETPROSPECT_BASE}/email/find", json=find, headers=self._gp_headers(), timeout=95)
+                if r.status_code == 200:
+                    d = (r.json() or {}).get("data") or {}
+                    email, status = d.get("email"), str(d.get("status") or "").lower()
+                elif r.status_code in (401, 402, 429):
+                    r.raise_for_status()  # bad key / out of credits / rate limited: stop and report
+            if not email or not is_contactable(email, domain):
+                continue
+            out.append(
+                ContactCandidate(
+                    email=email,
+                    full_name=full,
+                    first_name=first,
+                    role_title=title,
+                    contact_type=contact_type,
+                    source=ContactSource.GETPROSPECT,
+                    verification_status={"valid": VerificationStatus.VERIFIED, "accept_all": VerificationStatus.ACCEPT_ALL,
+                                         "invalid": VerificationStatus.INVALID}.get(status, VerificationStatus.UNVERIFIED),
+                    source_confidence=0.85 if status == "valid" else 0.5,
+                    linkedin_url=p.get("linkedin_url"),
+                )
+            )
+        return out
+
+    async def find_named_people(
+        self, people: list[dict[str, Any]], domain: str, *, limit: int = 3
+    ) -> tuple[list[ContactCandidate], list[ProviderError]]:
+        """Work email for people named on the job page (e.g. LinkedIn's "Meet the hiring team"), by name + domain.
+        GetProspect Email Finder (1 credit per valid email) or, without a GetProspect key, Hunter Email Finder."""
+        domain = normalize_domain(domain)
+        has_gp = self.settings.getprospect_api_key is not None
+        has_hunter = self.settings.hunter_api_key is not None
+        errors: list[ProviderError] = []
+        if not people or not (has_gp or has_hunter):
+            return [], errors
+        own_client = self._client is None
+        client = self._client or make_http_client(self.settings)
+        out: list[ContactCandidate] = []
+        try:
+            for person in people[:limit]:
+                name = re.sub(r"\s+", " ", str(person.get("name") or "")).strip()
+                parts = name.split(" ")
+                if len(parts) < 2:
+                    continue
+                first, last = parts[0], parts[-1]
+                email, status, source = None, "", ContactSource.GETPROSPECT if has_gp else ContactSource.HUNTER
+                try:
+                    if has_gp:
+                        r = await client.post(
+                            f"{GETPROSPECT_BASE}/email/find", headers=self._gp_headers(), timeout=95,
+                            json={"data": {"first_name": first, "last_name": last, "domain": domain}},
+                        )
+                        if r.status_code in (401, 402, 429):
+                            r.raise_for_status()
+                        d = ((r.json() or {}).get("data") or {}) if r.status_code == 200 else {}
+                        email, status = d.get("email"), str(d.get("status") or "").lower()
+                    else:
+                        data = await get_json(
+                            client, f"{HUNTER_BASE}/email-finder", headers=self._hunter_headers(),
+                            params={"domain": domain, "first_name": first, "last_name": last},
+                        )
+                        d = data.get("data") or {}
+                        email = d.get("email")
+                        status = str((d.get("verification") or {}).get("status") or "").lower()
+                except Exception as exc:
+                    errors.append(ProviderError(provider=source.value, error=f"email finder: {exc}"[:500]))
+                    break
+                if not email or not is_contactable(email, domain):
+                    continue
+                title = person.get("title") or None
+                out.append(
+                    ContactCandidate(
+                        email=email, full_name=name, first_name=first, role_title=title,
+                        contact_type=classify_title(title) or ContactType.RECRUITER, source=source,
+                        verification_status={"valid": VerificationStatus.VERIFIED, "accept_all": VerificationStatus.ACCEPT_ALL,
+                                             "invalid": VerificationStatus.INVALID}.get(status, VerificationStatus.UNVERIFIED),
+                        source_confidence=0.9 if status == "valid" else 0.6,
+                        linkedin_url=person.get("profile_url") or None,
+                    )
+                )
+        finally:
+            if own_client:
+                await client.aclose()
+        return out, errors
+
     # --- pipeline ----------------------------------------------------------------------------------
 
     async def find_contacts(
@@ -342,8 +494,9 @@ class EnrichmentService:
 
         has_hunter = self.settings.hunter_api_key is not None
         has_apollo = self.settings.apollo_api_key is not None
-        if not (has_hunter or has_apollo):
-            result.errors.append(ProviderError(provider="config", error="no HUNTER_API_KEY or APOLLO_API_KEY"))
+        has_gp = self.settings.getprospect_api_key is not None
+        if not (has_hunter or has_apollo or has_gp):
+            result.errors.append(ProviderError(provider="config", error="no HUNTER_API_KEY, APOLLO_API_KEY or GETPROSPECT_API_KEY"))
             return result
 
         own_client = self._client is None
@@ -354,6 +507,8 @@ class EnrichmentService:
                 calls["hunter"] = self.hunter_domain_search(client, domain)
             if has_apollo:
                 calls["apollo"] = self.apollo_search_and_enrich(client, domain, max_enrich=max_enrich)
+            if has_gp:
+                calls["getprospect"] = self.getprospect_search(client, domain, max_reveal=self.settings.getprospect_max_emails)
             outcomes = await asyncio.gather(*calls.values(), return_exceptions=True)
 
             found: list[ContactCandidate] = []
@@ -386,6 +541,14 @@ class EnrichmentService:
                         break
                 ranked = rank_candidates(ranked, employee_count)
 
+            if not ranked:
+                bounced = sum(1 for c in _merge(found) if c.verification_status == VerificationStatus.INVALID)
+                if bounced:
+                    result.errors.append(ProviderError(
+                        provider="verify",
+                        error=(f"{bounced} {'person' if bounced == 1 else 'people'} found at {domain}, but every email failed "
+                               "verification (it would bounce), so none were kept"),
+                    ))
             result.candidates = ranked
             result.best = ranked[0] if ranked else None
             return result

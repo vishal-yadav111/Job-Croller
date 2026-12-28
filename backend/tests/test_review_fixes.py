@@ -125,5 +125,73 @@ class ReviewFixesTest(unittest.TestCase):
         self.assertEqual(asyncio.run(guard.sends_today(FakeSession(), "me@example.com")), 3)  # type: ignore[arg-type]
 
 
+    def test_publish_event_delivers_locally_without_redis(self) -> None:
+        from app.core.events import publish_event, subscribe_local, unsubscribe_local
+
+        async def run() -> str:
+            q = subscribe_local()
+            try:
+                with patch("app.core.events.get_redis", side_effect=ConnectionError("redis down")):
+                    await publish_event("hunt_finished", new_jobs=4, errors=0)
+                return q.get_nowait()
+            finally:
+                unsubscribe_local(q)
+
+        raw = asyncio.run(run())
+        self.assertIn('"hunt_finished"', raw)
+        self.assertIn('"new_jobs": 4', raw)
+
+
+    def test_hunt_status_tracks_sources_accepted_and_rejections(self) -> None:
+        from app.services import hunt_status
+
+        async def run() -> dict:
+            await hunt_status.begin_hunt("manual", [("arbeitnow", "global"), ("jobicy", "python")])
+            await hunt_status.record_source("arbeitnow", "global", fetched=12)
+            await hunt_status.record_source("jobicy", "python", fetched=0, error="timeout")
+            snap = await hunt_status.finish_hunt(
+                fetched_total=12,
+                new_jobs=2,
+                already_known=3,
+                filtered_out=6,
+                too_old=1,
+                duplicates_in_batch=0,
+                skipped_sources=[],
+                errors=[{"source": "jobicy", "board": "python", "error": "timeout"}],
+                accepted=[{"title": "Python Engineer", "company": "Acme", "source": "arbeitnow", "location": "Remote"}],
+                rejected=[{"title": "Senior Dev", "company": "Beta", "source": "arbeitnow", "location": "Remote", "stage": "role_filter", "reason": "Senior/Lead title excluded"}],
+            )
+            hunt_status.record_pipeline_rejections([
+                {"title": "Remote US Dev", "company": "Gamma", "source": "arbeitnow", "location": "US", "stage": "deterministic_fit", "reason": "limited to US (not open to India)"}
+            ])
+            return hunt_status.get_hunt_status()
+
+        with patch("app.core.events.get_redis", side_effect=ConnectionError("redis down")):
+            st = asyncio.run(run())
+        self.assertFalse(st["running"])
+        self.assertEqual(st["totals"]["fetched_total"], 12)
+        self.assertEqual(st["totals"]["filtered_out"], 7)
+        self.assertEqual(len(st["accepted"]), 1)
+        self.assertEqual(len(st["rejected"]), 2)
+        self.assertEqual(st["sources"]["jobicy:python"]["status"], "error")
+
+
+    def test_all_requested_indian_cities_supported(self) -> None:
+        from app.agents.orchestrator_graph import INDIA_LOCATION_TOKENS
+        from app.core.config import Settings
+        from app.services.board_catalog import CURATED_COMPANIES, slug_guesses_for
+
+        s = Settings()
+        cities = ["Delhi", "NCR", "Gurgaon", "Pune", "Mumbai", "Bengaluru", "Hyderabad", "Chennai", "Andhra Pradesh"]
+        for c in cities:
+            self.assertIn(c, s.target_cities)
+            self.assertIn(c.lower(), INDIA_LOCATION_TOKENS)
+            self.assertIsNone(remote_region_restriction(f"Remote - {c}", "Software Engineer"))
+        self.assertIsNone(remote_region_restriction("Remote - Visakhapatnam, India", "AI Engineer"))
+        self.assertIsNone(remote_region_restriction("Remote - Vijayawada", "Backend Engineer"))
+        self.assertGreaterEqual(len(CURATED_COMPANIES), 100)
+        self.assertIn("razorpay", slug_guesses_for("Razorpay", "razorpay.com"))
+
+
 if __name__ == "__main__":
     unittest.main()

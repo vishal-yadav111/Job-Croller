@@ -117,8 +117,11 @@ class JobPilotState(TypedDict, total=False):
 
 UNRELATED_CORE_STACKS = {"Java", "Spring", "C#", ".NET", "Golang", "Rust", "PHP", "Ruby", "Angular", "Vue"}
 INDIA_LOCATION_TOKENS = (
-    "india", "delhi", "noida", "gurgaon", "faridabad", "ghaziabad", "bangalore", "mumbai", "pune", "hyderabad",
-    "chennai", "kolkata", "ahmedabad", "jaipur", "chandigarh", "kochi", "indore", "trivandrum", "coimbatore",
+    "india", "delhi", "ncr", "noida", "gurgaon", "gurugram", "faridabad", "ghaziabad",
+    "bangalore", "bengaluru", "mumbai", "navi mumbai", "thane", "pune", "pimpri",
+    "hyderabad", "secunderabad", "chennai", "kolkata", "ahmedabad", "jaipur",
+    "chandigarh", "kochi", "indore", "trivandrum", "coimbatore",
+    "andhra pradesh", "visakhapatnam", "vizag", "vijayawada", "tirupati", "amaravati", "guntur",
 )
 
 
@@ -240,6 +243,8 @@ class GraphDeps:
     guard: OutboundGuard
     gmail: Any | None  # GmailService, None when Gmail is not configured
     profile_loader: Callable[[], CandidateProfile]
+    # async (company, *, title, jd_text, urls, hints, allow_hunter) -> DomainGuess | None ; None = don't look up
+    domain_resolver: Any = None
 
 
 def _transient(exc: Exception) -> bool:
@@ -285,7 +290,15 @@ def build_graph(deps: GraphDeps) -> StateGraph:
         }
 
     async def deterministic_filter(state: JobPilotState) -> dict[str, Any]:
-        passed, reason = deterministic_fit(brief(state), deps.profile_loader(), s)
+        job = brief(state)
+        passed, reason = deterministic_fit(job, deps.profile_loader(), s)
+        if not passed and job.force_draft:
+            await store.record_deterministic(state["job_id"], True, f"overridden (force_draft): {reason}")
+            return {
+                "deterministic_pass": True,
+                "reject_reason": reason,
+                "errors": [f"rule filter overridden by Save Anyway: {reason}"],
+            }
         await store.record_deterministic(state["job_id"], passed, reason)
         update: dict[str, Any] = {"deterministic_pass": passed, "reject_reason": reason}
         if not passed:
@@ -293,8 +306,18 @@ def build_graph(deps: GraphDeps) -> StateGraph:
         return update
 
     async def jev_tech_fit(state: JobPilotState) -> dict[str, Any]:
-        decision = await tech_fit_gate(deps.jev, brief(state), deps.profile_loader())
+        job = brief(state)
+        decision = await tech_fit_gate(deps.jev, job, deps.profile_loader())
         payload = decision.as_state()
+        if job.force_draft and decision.passed is not True:
+            payload = {**payload, "raw_passed": decision.passed, "passed": True, "force_draft": True}
+            if not payload.get("tier"):
+                payload["tier"] = "TIER_2_BACKUP"
+            await store.record_fit(state["job_id"], payload)
+            return {
+                "jev_fit_decision": payload,
+                "errors": [f"fit gate noted ({decision.reason}), continuing because Save Anyway was requested"],
+            }
         await store.record_fit(state["job_id"], payload)
         update: dict[str, Any] = {"jev_fit_decision": payload}
         if decision.passed is False:
@@ -332,25 +355,83 @@ def build_graph(deps: GraphDeps) -> StateGraph:
     async def enrich_contact(state: JobPilotState) -> dict[str, Any]:
         job = brief(state)
         errors: list[str] = []
+        found_contacts: list[dict[str, Any]] = []
+        seen_emails: set[str] = set()
+
+        def remember(c: dict[str, Any]) -> None:
+            em = str(c.get("email") or "").lower()
+            if em and em not in seen_emails:
+                seen_emails.add(em)
+                found_contacts.append({
+                    "email": em,
+                    "full_name": c.get("full_name"),
+                    "first_name": c.get("first_name"),
+                    "role_title": c.get("role_title"),
+                    "contact_type": c.get("contact_type"),
+                    "source": c.get("source"),
+                    "verification_status": c.get("verification_status"),
+                    "linkedin_url": c.get("linkedin_url"),
+                })
+
+        # No company domain means no email lookup at all: find the website first (free checks first; Hunter's
+        # company search only when paid lookups are allowed for this job).
+        if not job.company_domain and deps.domain_resolver is not None:
+            fit_now = state.get("jev_fit_decision") or {}
+            paid_ok = fit_now.get("tier") in s.enrichment_tiers or fit_now.get("human_override") or job.force_draft
+            try:
+                guess = await deps.domain_resolver(
+                    job.company,
+                    title=" ".join(t for t in (job.raw_title, job.title) if t),
+                    jd_text=job.jd_text,
+                    urls=[job.apply_url, job.source_url],
+                    hints=job.domain_hints,
+                    allow_hunter=bool(paid_ok) and s.domain_lookup_hunter,
+                )
+            except Exception as exc:  # the lookup is best effort; the job continues without it
+                guess = None
+                errors.append(f"domain lookup failed: {exc}"[:300])
+            if guess is not None:
+                if hasattr(store, "set_company_domain"):
+                    await store.set_company_domain(job.company_id, job.job_id, guess.domain, guess.source, guess.confidence)
+                job = job.model_copy(update={"company_domain": guess.domain})
+
         # Cheapest source first: a contact we already have, then emails the posting itself publishes (free),
-        # then paid providers (Hunter/Apollo credits), only for the fit tiers in ENRICHMENT_TIERS.
+        # then paid providers (Hunter/Apollo credits), only for the fit tiers in ENRICHMENT_TIERS (or force_draft).
         contact = await store.find_reusable_contact(job.company_id)
-        if contact is None:
-            published = contacts_from_text(job.jd_text, job.company_domain, job.company)
-            if published:
-                contact = await store.save_contact(job.company_id, published[0].model_dump(mode="json"))
+        if contact is not None:
+            remember(contact)
+        published = contacts_from_text(job.jd_text, job.company_domain, job.company)
+        for cand in published:
+            saved = await store.save_contact(job.company_id, cand.model_dump(mode="json"))
+            remember(cand.model_dump(mode="json") | {"id": saved.get("id")})
+            if contact is None:
+                contact = saved
         fit = state.get("jev_fit_decision") or {}
         tier = fit.get("tier")
-        # A job you approved by hand in fit review is worth a paid lookup whatever its tier.
-        if contact is None and tier not in s.enrichment_tiers and not fit.get("human_override"):
+        # A job you approved by hand in fit review or clicked "Save Anyway" on runs lookup regardless of tier.
+        allow_paid = tier in s.enrichment_tiers or fit.get("human_override") or job.force_draft
+        if contact is None and not allow_paid:
             errors.append(f"paid contact lookup skipped for {tier} (ENRICHMENT_TIERS={','.join(s.enrichment_tiers)})")
-        elif contact is None and job.company_domain:
+        elif job.company_domain and (contact is None or job.force_draft):
+            if job.hiring_team and hasattr(deps.enrichment, "find_named_people"):
+                named, named_errors = await deps.enrichment.find_named_people(job.hiring_team, job.company_domain)
+                errors += [f"{e.provider}: {e.error}" for e in named_errors]
+                for cand in named:
+                    saved = await store.save_contact(job.company_id, cand.model_dump(mode="json"))
+                    remember(cand.model_dump(mode="json") | {"id": saved.get("id")})
+                    if contact is None:
+                        contact = saved
             result = await deps.enrichment.find_contacts(job.company_domain, employee_count=job.employee_count)
-            errors = [f"{e.provider}: {e.error}" for e in result.errors]
-            if result.best is not None:
+            errors += [f"{e.provider}: {e.error}" for e in result.errors]
+            for cand in result.candidates:
+                saved = await store.save_contact(job.company_id, cand.model_dump(mode="json"))
+                remember(cand.model_dump(mode="json") | {"id": saved.get("id")})
+            if contact is None and result.best is not None:
                 contact = await store.save_contact(job.company_id, result.best.model_dump(mode="json"))
         elif contact is None:
-            errors.append("company domain unknown: add '<board>=<domain>' to the board config to enable enrichment")
+            errors.append("company website not found: add the company domain (e.g. acme.com) on the job to search for people")
+        if hasattr(store, "record_enrichment"):
+            await store.record_enrichment(job.job_id, found_contacts, errors)
         if contact is not None and contact.get("do_not_contact"):
             contact = None
             errors.append("best contact is marked do-not-contact")
@@ -365,16 +446,48 @@ def build_graph(deps: GraphDeps) -> StateGraph:
 
     async def manual_contact(state: JobPilotState) -> dict[str, Any]:
         job = brief(state)
-        payload = {
+        draft_preview: dict[str, Any] | None = None
+        # When the user clicked "Save Anyway & Draft Referral", draft the email from the full JD FIRST
+        # so they can see & copy it immediately even before a contact email is supplied!
+        if job.force_draft:
+            try:
+                problems, projects = await deps.rag.select_projects(job)
+                if projects:
+                    request = deps.writer.build_request(
+                        job=job,
+                        contact={},
+                        projects=projects,
+                        profile=deps.profile_loader(),
+                        jd_problems=problems,
+                        outreach_mode=job.outreach_mode,
+                    )
+                    run = await deps.writer.draft(request)
+                    body_full = full_body(run.output.body, deps.profile_loader())
+                    draft_preview = {
+                        "subject": run.output.subject,
+                        "body": body_full,
+                        "evidence_slugs": list(run.output.evidence_slugs or [p.slug for p in projects]),
+                        "model_version": run.model_version,
+                        "status": "draft_preview",
+                    }
+                    if hasattr(store, "record_draft_preview"):
+                        await store.record_draft_preview(job.job_id, draft_preview)
+            except Exception as exc:
+                log.warning("Draft preview failed for job %s: %s", job.job_id, exc)
+        payload: dict[str, Any] = {
             "type": "contact_needed",
             "job": {"id": job.job_id, "company": job.company, "title": job.title, "url": job.source_url},
             "apply_url": job.apply_url or job.source_url,
             "enrichment_errors": state.get("errors", [])[-5:],
             "question": "No contact found. Provide one, apply via the form (extension autofill), or skip.",
         }
+        if draft_preview is not None:
+            payload["draft"] = {"subject": draft_preview["subject"], "body": draft_preview["body"]}
+            payload["question"] = "Referral email drafted from the JD. Provide a recipient email below to queue it, or copy the draft now."
         approval_id = await store.open_approval(
             ApprovalKind.SUBMIT_APPLICATION, job_id=job.job_id, thread_id=thread_id_for(job.job_id),
-            reason="No verified contact found", payload=payload,
+            reason="Referral draft ready — contact email needed" if draft_preview else "No verified contact found",
+            payload=payload,
         )
         decision: ContactDecision = ask_human(ContactDecision, payload | {"approval_id": approval_id})
         if decision.action == "provide_contact":
@@ -659,6 +772,9 @@ def build_graph(deps: GraphDeps) -> StateGraph:
 
 
 def default_deps(settings: Settings | None = None) -> GraphDeps:
+    import functools
+
+    from app.services.domain_resolver import resolve_company_domain
     from app.services.enrichment_service import get_enrichment_service
     from app.services.gmail_service import get_gmail_service
     from app.services.jev_service import get_jev_service
@@ -672,6 +788,7 @@ def default_deps(settings: Settings | None = None) -> GraphDeps:
         store=SqlPipelineStore(),
         jev=jev,
         enrichment=get_enrichment_service(),
+        domain_resolver=functools.partial(resolve_company_domain, settings=s, allow_guess=s.domain_guessing),
         rag=EvidenceRAG(s),
         writer=OutreachWriter(s),
         qa=QALanguageGuard(jev, s),

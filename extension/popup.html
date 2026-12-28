@@ -18,6 +18,7 @@
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="job" role="tab">This Job</button>
     <button class="tab" data-tab="shortlist" role="tab">Shortlist</button>
+    <button class="tab" data-tab="linkedin" role="tab">LinkedIn</button>
     <button class="tab" data-tab="settings" role="tab">Settings</button>
   </nav>
 
@@ -40,12 +41,21 @@
         </div>
         <ul id="dec-reasons" class="dec-list"></ul>
         <div id="dec-skills" class="chips"></div>
+        <div id="dec-match" class="match hidden">
+          <div class="row-between">
+            <span class="small"><strong>Resume match</strong> <span class="tiny muted">(keywords this job asks for)</span></span>
+            <span class="badge" id="match-score">—</span>
+          </div>
+          <div class="meter"><span id="match-bar"></span></div>
+          <div class="tiny muted" id="match-missing"></div>
+        </div>
       </div>
 
       <div class="field-grid">
         <label class="field">
           <span>Job title *</span>
           <input id="f-title" type="text" placeholder="e.g. Full Stack Engineer" />
+          <span class="tiny muted truncate" id="title-raw"></span>
         </label>
         <label class="field">
           <span>Company *</span>
@@ -54,6 +64,7 @@
         <label class="field">
           <span>Company domain</span>
           <input id="f-domain" type="text" placeholder="razorpay.com" />
+          <span class="tiny muted truncate" id="domain-src"></span>
         </label>
         <label class="field">
           <span>Location</span>
@@ -104,9 +115,34 @@
 
         <div id="ref-contact" class="subbox hidden"></div>
 
+        <div id="ref-people-box" class="subbox hidden">
+          <div class="row-between">
+            <strong class="small" id="ref-people-title">People &amp; emails found</strong>
+            <span class="badge muted" id="ref-people-count">0</span>
+          </div>
+          <div id="ref-people-list"></div>
+          <div id="ref-team-list" class="hidden"></div>
+          <div id="ref-enrich-notes" class="tiny muted hidden"></div>
+          <div class="btn-row"><button id="btn-find-people" class="btn btn-xs">Find people now</button></div>
+        </div>
+
+        <div id="resume-box" class="subbox">
+          <div class="row-between">
+            <strong class="small">Resume for this job</strong>
+            <span class="badge muted" id="resume-badge">not tailored</span>
+          </div>
+          <div class="tiny muted" id="resume-status">Re-orders and re-words your own profile for this job. Never adds skills or numbers you don't have.</div>
+          <ul class="dec-list hidden" id="resume-changes"></ul>
+          <div class="btn-row wrap">
+            <button id="btn-tailor" class="btn btn-xs">Tailor resume</button>
+            <button id="btn-resume-pdf" class="btn btn-xs">Download PDF</button>
+            <a id="link-resume" class="btn btn-xs" target="_blank" rel="noreferrer">Preview &amp; edit</a>
+          </div>
+        </div>
+
         <div id="ref-email-box" class="subbox hidden">
           <div class="row-between">
-            <strong class="small">Referral email draft</strong>
+            <strong class="small" id="ref-email-heading">Referral email draft</strong>
             <button class="btn btn-xs" id="btn-copy-email">Copy email</button>
           </div>
           <div class="tiny muted" id="ref-email-subj"></div>
@@ -127,6 +163,7 @@
           <a id="link-queue" class="btn btn-sm" target="_blank" rel="noreferrer">Open Queue</a>
           <a id="link-job" class="btn btn-sm" target="_blank" rel="noreferrer">Job Detail</a>
         </div>
+        <div id="send-status" class="subbox tiny hidden"></div>
         <p class="tiny muted" id="ref-note">
           Never auto-submits forms or auto-sends without approval in your Queue.
         </p>
@@ -146,8 +183,32 @@
       <div id="jobs-list" class="list"></div>
     </section>
 
+    <!-- TAB: LINKEDIN ASSIST -->
+    <section id="panel-linkedin" class="panel">
+      <div class="row-between">
+        <strong class="small">Today on LinkedIn</strong>
+        <span class="badge muted" id="li-count">— of —</span>
+      </div>
+      <div class="meter"><span id="li-bar"></span></div>
+      <p class="tiny muted" id="li-help">
+        Open the person's profile, click <strong>Message</strong> (or <strong>Connect → Add a note</strong>), then click
+        <strong>Fill</strong> here. JobPilot types the draft; you read it and press Send yourself. It never clicks or sends.
+      </p>
+      <div id="li-list" class="list"></div>
+      <div class="btn-row"><button id="btn-li-refresh" class="btn btn-sm">Refresh</button>
+        <a id="link-li-dash" class="btn btn-sm" target="_blank" rel="noreferrer">Open LinkedIn outreach</a></div>
+    </section>
+
     <!-- TAB 3: SETTINGS -->
     <section id="panel-settings" class="panel">
+      <div id="profile-box" class="subbox">
+        <div class="row-between">
+          <strong class="small">Your profile &amp; resume</strong>
+          <span class="badge muted" id="profile-pct">—</span>
+        </div>
+        <ul class="dec-list" id="profile-todo"></ul>
+        <div class="btn-row"><a id="link-profile" class="btn btn-xs" target="_blank" rel="noreferrer">Upload resume / edit profile</a></div>
+      </div>
       <label class="field">
         <span>Backend API URL</span>
         <input id="s-api-url" type="url" placeholder="http://localhost:8000" />

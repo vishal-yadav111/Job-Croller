@@ -150,6 +150,7 @@ function LinkedInInner() {
   if (jobFilter) qs.set("job_id", jobFilter);
   const { data, error, loading, reload } = useApi<LinkedInTaskList>(`/api/linkedin/tasks?${qs}`, { refreshOn: ["linkedin_"] });
   const { busy, run } = useAction();
+  const { data: today } = useApi<{ limit: number; used: number; left: number; resets_at: string }>("/api/linkedin/today", { refreshOn: ["linkedin_"] });
 
   const groups = new Map<number, { job: LinkedInTask["job"]; tasks: LinkedInTask[] }>();
   for (const t of data?.items ?? []) {
@@ -165,11 +166,15 @@ function LinkedInInner() {
         actions={<button className="btn" onClick={() => void reload()} disabled={loading}><Icon name="refresh" /> Refresh</button>}
       />
       <Banner tone="info" title="You send every message">
-        JobPilot never logs in to or automates LinkedIn (that gets accounts restricted). Click <b>Find people</b>, pick the right person,
-        paste the note, and mark it sent. Free accounts can send only a few invitation notes per month, so start with the engineering manager.
+        JobPilot never logs in to or automates LinkedIn (that gets accounts restricted). Open the person&apos;s profile, click Message
+        (or Connect → Add a note), then click <b>Fill</b> in the extension&apos;s LinkedIn tab: it types the draft and you press Send.
+        Or copy the text here and paste it. Free accounts can send only a few invitation notes per month, so start with the engineering manager.
       </Banner>
       {data && (
-        <div className="grid-3" style={{ margin: "12px 0" }}>
+        <div className="grid-4" style={{ margin: "12px 0" }}>
+          <Stat label="Sent today" value={today ? today.used : "—"} of={today ? today.limit : undefined}
+            meter={today ? Math.min(1, today.used / Math.max(1, today.limit)) : undefined}
+            foot={today ? (today.left > 0 ? `${today.left} left today (LINKEDIN_DAILY_LIMIT); resets at midnight` : "Today's limit is used; resets at midnight") : undefined} />
           <Stat label="Notes sent (7 days)" value={data.stats.notes_sent_7d} foot="LinkedIn caps weekly invitations; keep it modest" />
           <Stat label="Notes sent (30 days)" value={data.stats.notes_sent_30d} />
           <Stat label="Replies" value={data.stats.replies} />

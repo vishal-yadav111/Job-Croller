@@ -200,12 +200,24 @@ class Settings(BaseSettings):
     lever_boards: CsvList = Field(default_factory=list)
     ashby_boards: CsvList = Field(default_factory=list)
     workable_boards: CsvList = Field(default_factory=list)
+    smartrecruiters_boards: CsvList = Field(default_factory=list)
+    smartrecruiters_country: str = "in"  # only postings in this country (ISO code); empty = all countries
+    recruitee_boards: CsvList = Field(default_factory=list)
     rss_feeds: CsvList = Field(default_factory=list)
     serpapi_api_key: SecretStr | None = None
     serpapi_interval_hours: int = Field(default=24, ge=1, le=168)  # Google Jobs searches use a monthly quota
     # More public job sources (no scraping: each is an official API or feed).
     remotive_categories: CsvList = Field(default_factory=lambda: ["software-dev"])  # empty = off
     hn_whos_hiring: bool = True  # Hacker News monthly "Ask HN: Who is hiring?" thread
+    arbeitnow_enabled: bool = True  # Free public JSON API (remote & EU/global tech roles, no key)
+    working_nomads_enabled: bool = True  # Free public JSON API (remote dev jobs, no key)
+    jobicy_tags: CsvList = Field(default_factory=lambda: ["dev", "python", "ai"])  # Free public JSON API (no key)
+    remoteok_enabled: bool = True  # Free public JSON API (remoteok.com/api, no key)
+    himalayas_enabled: bool = True  # Free public JSON API (himalayas.app/jobs/api, no key)
+    the_muse_enabled: bool = False  # themuse.com/api/public/jobs answers 404 since Dec 2026 (API retired); kept for if it returns
+    hasjob_enabled: bool = True  # hasjob.co public feed: Indian tech startups (no key)
+    python_jobs_enabled: bool = True  # python.org/jobs public feed (no key)
+    hn_jobs_enabled: bool = True  # Hacker News job posts, mostly YC startups (official HN API, no key)
     # Jooble job search API (free key: jooble.org/api/about). Aggregates thousands of boards, strong in India.
     jooble_api_key: SecretStr | None = None
     jooble_location: str = "India"
@@ -217,6 +229,18 @@ class Settings(BaseSettings):
     # LinkedIn outreach assistant: drafts only, you send. Free accounts allow ~200-character invitation notes.
     linkedin_note_max_chars: int = Field(default=200, ge=100, le=300)
     linkedin_followup_days: int = Field(default=4, ge=2, le=14)
+    # LinkedIn assist: most messages / notes the extension will fill per day (you still press Send).
+    linkedin_daily_limit: int = Field(default=5, ge=1, le=20)
+    # AI scout: Claude Code / Codex (ChatGPT) / Gemini CLI search the web through the JobPilot connector (MCP).
+    ai_scout_enabled: bool = True
+    ai_scout_agents: CsvList = Field(default_factory=lambda: ["claude", "codex", "gemini"])  # each installed one runs
+    ai_scout_hour: int = Field(default=8, ge=0, le=23)  # daily, local time
+    ai_scout_timeout_minutes: int = Field(default=20, ge=3, le=90)
+    ai_scout_max_new_jobs: int = Field(default=15, ge=1, le=50)  # per agent per run
+    ai_scout_max_budget_usd: float = Field(default=3.0, gt=0, le=50)  # Claude Code stops a run at this cost
+    claude_cli_path: str | None = None  # auto-detected (PATH, then the VS Code / Antigravity extension)
+    codex_cli_path: str | None = None
+    gemini_cli_path: str | None = None
     # Job-alert emails in your own Gmail (LinkedIn / Naukri / Wellfound / Indeed alerts) become jobs.
     job_alerts_enabled: bool = True
     job_alerts_lookback_days: int = Field(default=8, ge=1, le=30)
@@ -229,8 +253,20 @@ class Settings(BaseSettings):
     adzuna_app_id: str | None = None  # free key at developer.adzuna.com; aggregates Indian job boards
     adzuna_app_key: SecretStr | None = None
     adzuna_country: str = "in"
+    target_cities: CsvList = Field(
+        default_factory=lambda: [
+            "Delhi", "NCR", "Gurgaon", "Pune", "Mumbai", "Bengaluru", "Hyderabad", "Chennai", "Andhra Pradesh",
+        ]
+    )
     hunter_api_key: SecretStr | None = None
     apollo_api_key: SecretStr | None = None
+    # GetProspect (getprospect.com, official API, free plan): people at a company + their work email.
+    # People search is free; each revealed valid email costs 1 credit, so only the best few are revealed.
+    getprospect_api_key: SecretStr | None = None
+    getprospect_max_emails: int = Field(default=3, ge=0, le=10)
+    # Find the company's website when a job didn't give it: guess name.com/.ai/... and check the homepage.
+    domain_guessing: bool = True
+    domain_lookup_hunter: bool = True  # last resort: Hunter domain search by company name (1 search credit)
     http_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
 
     # --- Candidate -------------------------------------------------------------
@@ -245,10 +281,15 @@ class Settings(BaseSettings):
         "lever_boards",
         "ashby_boards",
         "workable_boards",
+        "smartrecruiters_boards",
+        "recruitee_boards",
         "rss_feeds",
         "job_alert_senders",
+        "ai_scout_agents",
         "enrichment_tiers",
         "remotive_categories",
+        "jobicy_tags",
+        "target_cities",
         mode="before",
     )
     @classmethod

@@ -87,9 +87,21 @@ class JobSource(StrEnum):
     SERPAPI = "serpapi"
     REMOTIVE = "remotive"
     HACKER_NEWS = "hackernews"
+    ARBEITNOW = "arbeitnow"
+    WORKING_NOMADS = "workingnomads"
+    JOBICY = "jobicy"
+    REMOTEOK = "remoteok"
+    HIMALAYAS = "himalayas"
+    THE_MUSE = "themuse"
+    SMARTRECRUITERS = "smartrecruiters"
+    RECRUITEE = "recruitee"
+    HASJOB = "hasjob"  # hasjob.co public Atom feed (Indian tech jobs)
+    PYTHON_JOBS = "pythonjobs"  # python.org/jobs public RSS feed
+    HN_JOBS = "hnjobs"  # Hacker News job posts (mostly YC startups), official HN API
     ADZUNA = "adzuna"
     JOOBLE = "jooble"
     JSEARCH = "jsearch"
+    AI_SCOUT = "ai_scout"  # found by Claude / Codex / Gemini through the JobPilot connector, then verified
     EMAIL_ALERT = "email_alert"  # parsed from job-alert emails in your own inbox (LinkedIn, Naukri, Wellfound ...)
     TAVILY = "tavily"
     MANUAL = "manual"
@@ -149,6 +161,7 @@ class ContactType(StrEnum):
     CTO = "cto"
     TECHNICAL_RECRUITER = "technical_recruiter"
     RECRUITER = "recruiter"
+    PEER_ENGINEER = "peer_engineer"  # an engineer on the team: the person most likely to refer you
     GENERIC_INBOX = "generic_inbox"  # careers@ / jobs@: only used when no real person is found
 
 
@@ -157,6 +170,7 @@ class ContactSource(StrEnum):
     APOLLO = "apollo"
     ATS_LISTING = "ats_listing"
     MANUAL = "manual"
+    GETPROSPECT = "getprospect"
 
 
 class VerificationStatus(StrEnum):
@@ -704,6 +718,25 @@ class LinkedInTask(TimestampMixin, Base):
     __table_args__ = (UniqueConstraint("job_id", "target_role"),)
 
 
+class ScoutRun(Base):
+    """One AI-scout run: an AI assistant (Claude Code, Codex, Gemini CLI) searched the web through the JobPilot
+    connector. It can only read, check fit, add jobs and draft; it cannot send or submit anything."""
+
+    __tablename__ = "scout_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent: Mapped[str] = mapped_column(String(40), nullable=False)  # claude | codex | gemini | interactive
+    trigger: Mapped[str] = mapped_column(String(40), nullable=False, default="schedule")  # schedule | manual | chat
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="running")  # running | ok | failed | skipped
+    jobs_added: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    jobs_rejected: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    summary: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    cost_usd: Mapped[float | None] = mapped_column(Float)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class SystemFlag(Base):
     """Global switches. `outbound_paused` = true stops every send and follow-up immediately."""
 
@@ -717,3 +750,38 @@ class SystemFlag(Base):
 
 
 OUTBOUND_PAUSED_FLAG = "outbound_paused"
+
+
+class PageCapture(Base):
+    """Everything the browser extension read from one job page you opened and scanned (your click, one tab).
+    Kept even if you never save the job, so nothing you looked at is lost."""
+
+    __tablename__ = "page_captures"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    site: Mapped[str] = mapped_column(String(60), nullable=False, index=True)  # linkedin | naukri | greenhouse | other ...
+    title_raw: Mapped[str | None] = mapped_column(String(500))
+    title: Mapped[str | None] = mapped_column(String(500))  # after clean_job_title
+    company_name: Mapped[str | None] = mapped_column(String(255), index=True)
+    company_domain: Mapped[str | None] = mapped_column(String(255))
+    location: Mapped[str | None] = mapped_column(String(500))
+    jd_text: Mapped[str | None] = mapped_column(Text)
+    data: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)  # every extracted field
+    job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"), index=True)
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+
+
+class TailoredResume(Base):
+    """A resume version made for one job: your profile's facts, re-ordered and re-worded for that job's description.
+    `content` is the structured resume (rendered to HTML / PDF on request); every line traces back to the profile."""
+
+    __tablename__ = "tailored_resumes"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    content: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    match_before: Mapped[float | None] = mapped_column(Float)  # keyword match of your base profile, 0-100
+    match_after: Mapped[float | None] = mapped_column(Float)  # keyword match of this tailored version
+    model_version: Mapped[str | None] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

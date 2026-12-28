@@ -51,6 +51,7 @@ export interface JobRow {
   id: number;
   title: string;
   company: string;
+  company_id?: number;
   company_domain: string | null;
   location: string | null;
   remote_type: string;
@@ -116,12 +117,40 @@ export interface JobRationale {
   outreach_mode?: "direct" | "referral";
   applied_manually?: boolean;
   applied_at?: string | null;
+  raw_title?: string | null;
+  domain_found?: { domain: string; source: string; confidence?: number } | null;
+  hiring_team?: HiringPerson[];
+}
+
+export interface HiringPerson { name: string; title?: string; profile_url?: string; email?: string }
+
+export interface PersonFound {
+  email: string;
+  full_name: string | null;
+  first_name?: string | null;
+  role_title: string | null;
+  contact_type?: string | null;
+  source?: string | null;
+  verification_status?: string | null;
+  linkedin_url?: string | null;
+  do_not_contact?: boolean;
+}
+
+export interface DraftPreview {
+  subject: string;
+  body: string;
+  evidence_slugs?: string[];
+  model_version?: string | null;
+  status?: string;
 }
 
 export interface JobDetail extends JobRow {
   jd_text: string;
   min_years_required: number | null;
   fit_rationale: JobRationale | null;
+  people_found?: PersonFound[];
+  enrichment_errors?: string[];
+  draft_preview?: DraftPreview | null;
   outreach: OutreachRow[];
   approvals: Approval[];
   decisions: JevDecisionRow[];
@@ -199,6 +228,7 @@ export interface ContactNeededPayload {
   job: JobRef;
   apply_url: string;
   enrichment_errors: string[];
+  draft?: { subject: string; body: string };
   question: string;
 }
 
@@ -366,6 +396,52 @@ export interface LiveEvent {
   [key: string]: unknown;
 }
 
+export interface HuntSourceStatus {
+  source: string;
+  board: string;
+  status: "running" | "ok" | "error" | "skipped";
+  fetched: number;
+  error: string | null;
+}
+
+export interface HuntAcceptedItem {
+  title: string;
+  company: string;
+  source: string;
+  location: string;
+  url?: string;
+}
+
+export interface HuntRejectedItem {
+  title: string;
+  company: string;
+  source: string;
+  location: string;
+  stage: string;
+  reason: string;
+}
+
+export interface HuntStatus {
+  running: boolean;
+  trigger: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  sources: Record<string, HuntSourceStatus>;
+  totals: {
+    fetched_total: number;
+    new_jobs: number;
+    already_known: number;
+    filtered_out: number;
+    too_old: number;
+    duplicates_in_batch: number;
+    errors: number;
+  };
+  accepted: HuntAcceptedItem[];
+  rejected: HuntRejectedItem[];
+  errors: { source: string; board: string; error: string }[];
+  skipped_sources: string[];
+}
+
 export interface SearchCriteria {
   experience_years: number;
   experience_source: string;
@@ -476,3 +552,124 @@ export interface AlertsStatus {
     ran_at?: string;
   } | null;
 }
+
+// --- AI scout (Claude Code / Codex / Gemini CLI via the JobPilot connector) ------------------------
+export interface ScoutAgent { agent: string; label: string; enabled: boolean; path: string | null; install: string }
+export interface ScoutStatus {
+  enabled: boolean;
+  hour: number;
+  timezone: string;
+  max_new_jobs: number;
+  agents: ScoutAgent[];
+  running: boolean;
+  snippets: Record<"claude_code" | "claude_desktop" | "codex" | "gemini", string>;
+}
+export interface ScoutRun {
+  id: number;
+  agent: string;
+  trigger: string;
+  status: "running" | "ok" | "failed" | "skipped";
+  jobs_added: number;
+  jobs_rejected: number;
+  summary: string | null;
+  error: string | null;
+  cost_usd: number | null;
+  started_at: string;
+  finished_at: string | null;
+  jobs: { job_id: number; title: string; company: string; status: string }[];
+}
+
+// --- People & pages (contacts found, extension page captures, send readiness) ----------------------
+export interface ContactRow extends PersonFound {
+  id: number;
+  do_not_contact: boolean;
+  company_id: number;
+  company: string | null;
+  company_domain: string | null;
+  found_at: string | null;
+  jobs: { job_id: number; title: string; status: string }[];
+}
+export interface ContactList { total: number; with_email: number; items: ContactRow[] }
+export interface CaptureRow {
+  id: number;
+  url: string;
+  site: string;
+  title: string | null;
+  title_raw: string | null;
+  company_name: string | null;
+  company_domain: string | null;
+  location: string | null;
+  jd_chars: number;
+  jd_text: string;
+  data: Record<string, unknown> & { hiring_team?: HiringPerson[]; posted?: string; applicants?: string; extracted_by?: string[] };
+  job_id: number | null;
+  captured_at: string | null;
+}
+export interface CaptureList { total: number; by_site: Record<string, number>; items: CaptureRow[] }
+export interface Readiness {
+  can_send: boolean;
+  dry_run: boolean;
+  gmail_connected: boolean;
+  paused: boolean;
+  daily_cap: number;
+  sent_today: number | null;
+  providers: Record<"hunter" | "apollo" | "getprospect", boolean>;
+  waiting: Record<string, number>;
+  outreach: Record<string, number>;
+  contacts_with_email: number;
+  blockers: { key: string; text: string; fix: string }[];
+}
+export interface FindPeopleResult { job_id: number; company_domain: string | null; domain_source: string | null; people: PersonFound[]; notes: string[] }
+
+// ---- Profile, resume upload, keyword match, tailored resumes ------------------------------------
+export interface WorkEntry { company: string; title: string; location: string; start: string; end: string; bullets: string[]; tech_stack: string[] }
+export interface EducationEntry { school: string; degree: string; field: string; start: string; end: string; score: string }
+export interface EvidenceEntry { slug: string; name: string; summary: string; tech_stack: string[]; problem_domains: string[]; verified_claims: string[] }
+export interface CandidateProfileDoc {
+  identity: { full_name: string; first_name: string; email: string; phone: string; linkedin_url: string; github_url: string; portfolio_url: string; resume_url?: string };
+  headline: string;
+  years_experience: number;
+  location: { current?: string; open_to_relocation?: string; open_to_remote?: boolean; preferred_work_modes?: string[] } & Record<string, unknown>;
+  target_roles: string[];
+  skills: Record<string, string[]>;
+  evidence_bank: EvidenceEntry[];
+  summary?: string;
+  experience?: WorkEntry[];
+  education?: EducationEntry[];
+  certifications?: string[];
+  [key: string]: unknown;
+}
+export interface ChecklistItem { key: string; label: string; done: boolean; hint: string }
+export interface ProfileResponse {
+  profile: CandidateProfileDoc;
+  checklist: ChecklistItem[];
+  complete_pct: number;
+  resume_file: { exists: boolean; name: string; size?: number; updated_at?: string };
+  years_from_config: number | null;
+}
+export interface ResumeUploadResult {
+  parsed_by: "ai" | "rules";
+  proposed: CandidateProfileDoc;
+  notes: string[];
+  warnings: string[];
+  text_chars: number;
+  file: { kind: string; saved_as: string; used_for_applications: boolean };
+}
+export interface KeywordMatch { score: number | null; jd_chars?: number; wanted: string[]; matched: string[]; addable: string[]; missing: string[] }
+export interface ResumeContent {
+  name: string;
+  headline: string;
+  contact: string[];
+  summary: string;
+  skills: { group: string; items: string[] }[];
+  experience: (Omit<WorkEntry, "tech_stack">)[];
+  projects: { slug: string; name: string; tech_stack: string[]; bullets: string[] }[];
+  education: EducationEntry[];
+  certifications: string[];
+  target: { job_id?: number; title: string; company: string } | null;
+  tailored_by: "ai" | "rules" | null;
+  changes: string[];
+  removed: string[];
+}
+export interface TailoredResumeRow { id: number; job_id: number; content: ResumeContent; match_before: number | null; match_after: number | null; model_version: string | null; created_at: string | null }
+export interface JobResume { job_id: number; base_match: KeywordMatch; tailored: TailoredResumeRow | null; tailored_match: KeywordMatch | null }

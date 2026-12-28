@@ -7,11 +7,14 @@ const DEFAULT_CONFIG = {
 let config = { ...DEFAULT_CONFIG };
 let activeJobId = null;
 let activeApplyUrl = "";
+let activeVerdict = "APPLY";
 let activeMeta = { hires_in: "", relocation: "", visa_sponsorship: "", salary: "", posted: "" };
 let evalTimer = null;
 let pollTimer = null;
 let latestReferral = null;
 let shortlistFilter = "awaiting";
+let activeCapture = { id: null, company_linkedin_url: "", hiring_team: [] };
+let resumeLoadedFor = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -52,6 +55,303 @@ async function api(path, init = {}) {
     throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
   }
   return parsed;
+}
+
+async function apiBlob(path) {
+  const headers = new Headers();
+  if (config.token) headers.set("Authorization", `Bearer ${config.token}`);
+  const resp = await fetch(`${config.apiUrl}${path}`, { headers, cache: "no-store" });
+  if (!resp.ok) {
+    let detail = `${resp.status} ${resp.statusText}`;
+    try { detail = (await resp.json()).detail || detail; } catch { /* not JSON */ }
+    throw new Error(detail);
+  }
+  const disposition = resp.headers.get("content-disposition") || "";
+  const name = (disposition.match(/filename="?([^";]+)"?/) || [])[1] || "resume.pdf";
+  return { blob: await resp.blob(), name };
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+// ---- Resume match (any page, nothing saved) -------------------------------------------------
+function chip(text, cls) {
+  const el = document.createElement("span");
+  el.className = `chip ${cls || ""}`;
+  el.textContent = text;
+  return el;
+}
+
+function renderMatch(m) {
+  const box = $("dec-match");
+  if (!m || m.score == null) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  const badge = $("match-score");
+  badge.textContent = `${m.score}%`;
+  badge.className = "badge " + (m.score >= 70 ? "good" : m.score >= 45 ? "warn" : "bad");
+  $("match-bar").style.width = `${m.score}%`;
+  const missing = $("match-missing");
+  missing.innerHTML = "";
+  if (m.addable?.length) {
+    missing.append(document.createTextNode("In your profile, not on the resume: "));
+    m.addable.slice(0, 6).forEach((t) => missing.append(chip(t, "add")));
+    missing.append(document.createElement("br"));
+  }
+  if (m.missing?.length) {
+    missing.append(document.createTextNode("You don't list: "));
+    m.missing.slice(0, 8).forEach((t) => missing.append(chip(t, "miss")));
+  } else {
+    missing.append(document.createTextNode(`Covers ${m.matched.length} of ${m.wanted.length} keywords.`));
+  }
+}
+
+async function loadMatch(title, jd) {
+  if (jd.length < 50) return renderMatch(null);
+  try {
+    renderMatch(await api("/api/match", { method: "POST", json: { title, jd_text: jd } }));
+  } catch {
+    renderMatch(null);
+  }
+}
+
+// ---- Tailored resume for the saved job --------------------------------------------------------
+function renderResume(data) {
+  const t = data?.tailored;
+  const badge = $("resume-badge");
+  const status = $("resume-status");
+  const changes = $("resume-changes");
+  changes.innerHTML = "";
+  $("link-resume").href = `${config.dashUrl}/jobs/${activeJobId}#resume`;
+  const before = data?.base_match?.score;
+  if (!t) {
+    badge.textContent = "not tailored";
+    badge.className = "badge muted";
+    $("btn-tailor").textContent = "Tailor resume";
+    status.textContent = (before != null ? `Your profile covers ${before}% of this job's keywords. ` : "") +
+      "Tailoring re-orders and re-words your own facts for this job; it never adds skills or numbers you don't have.";
+    changes.classList.add("hidden");
+    return;
+  }
+  const after = data.tailored_match?.score ?? t.match_after;
+  badge.textContent = after != null ? `${after}% match` : "tailored";
+  badge.className = "badge good";
+  $("btn-tailor").textContent = "Re-tailor";
+  status.textContent = `Tailored ${t.content.tailored_by === "ai" ? "by AI (fact-checked)" : "without AI (re-ordered only)"}` +
+    (before != null && after != null ? ` · keywords ${before}% → ${after}%` : "") +
+    " · autofill attaches this PDF.";
+  for (const c of (t.content.changes || []).slice(0, 4)) {
+    const li = document.createElement("li");
+    li.textContent = c;
+    changes.append(li);
+  }
+  changes.classList.toggle("hidden", !changes.children.length);
+}
+
+async function loadResume(jobId) {
+  if (!jobId) return;
+  try {
+    renderResume(await api(`/api/jobs/${jobId}/resume`));
+    resumeLoadedFor = jobId;
+  } catch {
+    /* resume box keeps its default text */
+  }
+}
+
+async function tailorResume() {
+  if (!activeJobId) return showToast("bad", "Save the job first.");
+  const btn = $("btn-tailor");
+  btn.disabled = true;
+  btn.textContent = "Tailoring…";
+  try {
+    renderResume(await api(`/api/jobs/${activeJobId}/resume`, { method: "POST", json: { use_ai: true } }));
+    showToast("good", "Tailored resume ready. Check it before you use it.");
+  } catch (err) {
+    showToast("bad", `Tailoring failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    if (btn.textContent === "Tailoring…") btn.textContent = "Tailor resume";
+  }
+}
+
+async function downloadResume() {
+  if (!activeJobId) return showToast("bad", "Save the job first.");
+  try {
+    const { blob, name } = await apiBlob(`/api/jobs/${activeJobId}/resume.pdf`);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (err) {
+    showToast("bad", `Download failed: ${err.message}`);
+  }
+}
+
+// ---- LinkedIn assist: fill the box YOU opened; YOU press Send. Daily limit set on the server. ----
+const LI_KIND = { connection_note: "Connection note", message_after_accept: "Message (after they accepted)", followup_message: "Follow-up" };
+
+function renderLiToday(t) {
+  const badge = $("li-count");
+  badge.textContent = `${t.used} of ${t.limit} sent today`;
+  badge.className = "badge " + (t.left === 0 ? "bad" : t.left <= 2 ? "warn" : "good");
+  $("li-bar").style.width = `${Math.min(100, Math.round((100 * t.used) / Math.max(1, t.limit)))}%`;
+}
+
+async function loadLinkedIn() {
+  $("link-li-dash").href = `${config.dashUrl}/linkedin`;
+  const list = $("li-list");
+  list.innerHTML = "";
+  let data;
+  try {
+    data = await api("/api/linkedin/today");
+  } catch (err) {
+    list.textContent = `Couldn't load: ${err.message}`;
+    return;
+  }
+  renderLiToday(data);
+  if (data.left === 0) {
+    const done = document.createElement("div");
+    done.className = "subbox tiny";
+    done.textContent = `Today's limit (${data.limit}) is used. It resets at midnight. Sending more makes LinkedIn more likely to restrict your account.`;
+    list.append(done);
+  }
+  if (!data.items.length) {
+    const empty = document.createElement("div");
+    empty.className = "tiny muted";
+    empty.textContent = "Nothing to send. Draft LinkedIn messages for a job on the dashboard (LinkedIn outreach) first.";
+    list.append(empty);
+    return;
+  }
+  for (const item of data.items) list.append(liItem(item, data.left));
+}
+
+function liItem(item, left) {
+  const box = document.createElement("div");
+  box.className = "job-item";
+  const head = document.createElement("div");
+  head.className = "small";
+  head.innerHTML = "";
+  const strong = document.createElement("strong");
+  strong.textContent = item.person_name || item.target_role;
+  head.append(strong, document.createTextNode(` · ${item.job.company}`));
+  const meta = document.createElement("div");
+  meta.className = "tiny muted";
+  meta.textContent = `${LI_KIND[item.next.copy] || item.next.copy} · ${item.job.title}`;
+  const name = document.createElement("input");
+  name.className = "li-name";
+  name.placeholder = "Their first name (read from the page if empty)";
+  name.value = (item.person_name || "").split(" ")[0] || "";
+  const preview = document.createElement("pre");
+  preview.className = "preview";
+  preview.textContent = item[item.next.copy] || "";
+  const row = document.createElement("div");
+  row.className = "btn-row wrap";
+  const fill = document.createElement("button");
+  fill.className = "btn btn-xs btn-primary";
+  fill.textContent = "Fill";
+  fill.disabled = left === 0;
+  const sent = document.createElement("button");
+  sent.className = "btn btn-xs hidden";
+  sent.textContent = "I sent it";
+  const notSent = document.createElement("button");
+  notSent.className = "btn btn-xs hidden";
+  notSent.textContent = "Didn't send";
+  const search = document.createElement("a");
+  search.className = "btn btn-xs";
+  search.target = "_blank";
+  search.rel = "noreferrer";
+  search.textContent = item.profile_url ? "Open profile" : "Find person";
+  search.href = item.profile_url || item.search_url;
+  const skip = document.createElement("button");
+  skip.className = "btn btn-xs";
+  skip.textContent = "Skip";
+  row.append(fill, sent, notSent, search, skip);
+  box.append(head, meta, name, preview, row);
+
+  let filled = null;
+  fill.addEventListener("click", async () => {
+    const tab = await activeTab();
+    if (!tab?.id || !/^https:\/\/([a-z]+\.)?linkedin\.com\//i.test(tab.url || "")) {
+      return showToast("bad", "Open the person's LinkedIn profile in this tab and click Message (or Connect → Add a note) first.");
+    }
+    try {
+      const profileUrl = /linkedin\.com\/in\//i.test(tab.url) ? tab.url.split("?")[0] : null;
+      filled = await api(`/api/linkedin/tasks/${item.id}/fill`, { method: "POST", json: { first_name: name.value.trim() || null, profile_url: profileUrl } });
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: (data) => { window.__JOBPILOT_LI_FILL__ = data; },
+        args: [{ text: filled.text, kind: filled.kind, firstName: name.value.trim(), maxChars: filled.max_chars }],
+      });
+      const [res] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content/linkedin_fill.js"] });
+      const out = res?.result || {};
+      if (!out.ok) return showToast("bad", out.reason || "Couldn't fill the box.");
+      if (out.usedName && !name.value) name.value = out.usedName;
+      showToast("good", "Filled. Read it, press Send on LinkedIn, then click “I sent it”.");
+      fill.classList.add("hidden");
+      sent.classList.remove("hidden");
+      notSent.classList.remove("hidden");
+    } catch (err) {
+      showToast("bad", err.message);
+    }
+  });
+  sent.addEventListener("click", async () => {
+    try {
+      const fullName = name.value.trim() && !item.person_name ? name.value.trim() : undefined;
+      const res = await api(`/api/linkedin/tasks/${item.id}`, { method: "POST", json: { status: filled?.status_when_sent, person_name: fullName } });
+      if (res.today) renderLiToday(res.today);
+      showToast("good", "Logged. JobPilot will remind you about the follow-up.");
+      void loadLinkedIn();
+    } catch (err) {
+      showToast("bad", err.message);
+    }
+  });
+  notSent.addEventListener("click", () => {
+    fill.classList.remove("hidden");
+    sent.classList.add("hidden");
+    notSent.classList.add("hidden");
+  });
+  skip.addEventListener("click", async () => {
+    try {
+      await api(`/api/linkedin/tasks/${item.id}`, { method: "POST", json: { status: "skipped" } });
+      void loadLinkedIn();
+    } catch (err) {
+      showToast("bad", err.message);
+    }
+  });
+  return box;
+}
+
+// ---- Profile completeness (Settings tab) ------------------------------------------------------
+async function loadProfileStatus() {
+  $("link-profile").href = `${config.dashUrl}/profile`;
+  try {
+    const res = await api("/api/profile");
+    const pct = $("profile-pct");
+    pct.textContent = `${res.complete_pct}% complete`;
+    pct.className = "badge " + (res.complete_pct >= 85 ? "good" : res.complete_pct >= 50 ? "warn" : "bad");
+    const list = $("profile-todo");
+    list.innerHTML = "";
+    const todo = (res.checklist || []).filter((i) => !i.done);
+    for (const item of todo.length ? todo : [{ label: "Everything is filled in.", hint: "" }]) {
+      const li = document.createElement("li");
+      li.textContent = item.hint ? `${item.label}: ${item.hint}` : item.label;
+      list.append(li);
+    }
+  } catch {
+    $("profile-pct").textContent = "offline";
+  }
 }
 
 async function checkConnection() {
@@ -98,10 +398,45 @@ async function extractFromCurrentTab() {
       salary: d.salary || "",
       posted: d.posted || "",
     };
+    activeCapture = { id: null, company_linkedin_url: d.company_linkedin_url || "", hiring_team: d.hiring_team || [] };
+    $("title-raw").textContent = "";
+    $("domain-src").textContent = d.company_domain ? "from the page" : "";
     updateJdCount();
+    await saveCapture(d);
     void runEvaluate();
   } catch (err) {
     showToast("bad", `Could not read this page: ${err.message}`);
+  }
+}
+
+// Every scan is saved in JobPilot (Captured pages), even if you never save the job.
+async function saveCapture(d) {
+  try {
+    const { jd_text, ...rest } = d;
+    const res = await api("/api/extension/capture", {
+      method: "POST",
+      json: {
+        url: d.source_url || d.apply_url,
+        title: d.title || "",
+        company_name: d.company_name || "",
+        company_domain: d.company_domain || "",
+        company_linkedin_url: d.company_linkedin_url || "",
+        location: d.location || "",
+        jd_text: jd_text || "",
+        data: rest,
+      },
+    });
+    activeCapture.id = res.capture_id;
+    if (res.title && res.title !== d.title) {
+      $("f-title").value = res.title;
+      $("title-raw").textContent = `Page said: ${d.title}`;
+    }
+    if (res.company_domain && !$("f-domain").value.trim()) {
+      $("f-domain").value = res.company_domain;
+      $("domain-src").textContent = `found from ${res.domain_source || "the page"}: check it`;
+    }
+  } catch (err) {
+    showToast("info", `Scan not saved: ${err.message}`);
   }
 }
 
@@ -118,6 +453,7 @@ async function runEvaluate() {
     card.classList.add("hidden");
     return;
   }
+  void loadMatch(title, jd);
   try {
     const res = await api("/api/extension/evaluate", {
       method: "POST",
@@ -133,6 +469,10 @@ async function runEvaluate() {
       },
     });
     const verdict = (res.verdict || "REVIEW").toUpperCase();
+    if (res.title && res.title !== title && !$("title-raw").textContent) {
+      $("title-raw").textContent = `Checked as: ${res.title}`;
+    }
+    activeVerdict = verdict;
     card.classList.remove("hidden", "apply", "review", "skip");
     card.classList.add(verdict.toLowerCase());
 
@@ -206,6 +546,7 @@ function updateJdCount() {
 function renderReferral(data) {
   latestReferral = data;
   activeJobId = data.job_id;
+  if (resumeLoadedFor !== data.job_id) void loadResume(data.job_id);
   const card = $("referral-card");
   card.classList.remove("hidden");
 
@@ -228,26 +569,90 @@ function renderReferral(data) {
   $("ref-meta").textContent = metaParts.join(" · ") || "Pipeline running — scoring fit & finding a referral contact…";
 
   const contactBox = $("ref-contact");
-  if (data.contact) {
-    contactBox.classList.remove("hidden");
-    contactBox.innerHTML = "";
-    const strong = document.createElement("strong");
-    strong.className = "small";
-    strong.textContent = `Contact: ${data.contact.full_name || data.contact.email}`;
-    const line = document.createElement("div");
-    line.className = "tiny muted";
-    line.textContent = [data.contact.role_title, data.contact.email].filter(Boolean).join(" · ");
-    contactBox.append(strong, line);
-  } else if (data.pending_approval_type === "contact_needed") {
-    contactBox.classList.remove("hidden");
-    contactBox.innerHTML = `<span class="small">No email found automatically. Add a contact in the Queue or copy the short DM below.</span>`;
+  const peopleBox = $("ref-people-box");
+  const peopleList = $("ref-people-list");
+  const people = Array.isArray(data.people_found) ? data.people_found : [];
+  const enrichErrors = Array.isArray(data.enrichment_errors) ? data.enrichment_errors : [];
+
+  contactBox.classList.add("hidden");
+  peopleBox.classList.remove("hidden");
+  $("ref-people-count").textContent = String(people.length);
+  peopleList.innerHTML = "";
+  if (people.length > 0) {
+    for (const p of people) {
+      const row = document.createElement("div");
+      row.className = "person-row";
+      const info = document.createElement("div");
+      info.className = "person-info";
+      const nameLine = document.createElement("div");
+      nameLine.className = "small truncate";
+      const strong = document.createElement("strong");
+      strong.textContent = p.full_name || p.email || "Unknown person";
+      nameLine.append(strong);
+      if (p.role_title) {
+        const role = document.createElement("span");
+        role.className = "muted";
+        role.textContent = ` · ${p.role_title}`;
+        nameLine.append(role);
+      }
+      const metaLine = document.createElement("div");
+      metaLine.className = "tiny muted truncate";
+      metaLine.textContent = [
+        p.email || "No email found",
+        p.verification_status ? p.verification_status.replace(/_/g, " ") : "",
+        p.source ? p.source.replace(/_/g, " ") : "",
+      ].filter(Boolean).join(" · ");
+      info.append(nameLine, metaLine);
+      row.append(info);
+      if (p.email) {
+        const copyBtn = document.createElement("button");
+        copyBtn.className = "btn btn-xs";
+        copyBtn.textContent = "Copy";
+        copyBtn.onclick = async () => {
+          await navigator.clipboard.writeText(p.email);
+          showToast("good", `Copied ${p.email}`);
+        };
+        row.append(copyBtn);
+      }
+      peopleList.append(row);
+    }
   } else {
-    contactBox.classList.add("hidden");
+    const empty = document.createElement("div");
+    empty.className = "tiny muted";
+    empty.textContent = "No contacts found yet.";
+    peopleList.append(empty);
+  }
+  const team = Array.isArray(data.hiring_team) ? data.hiring_team : [];
+  const teamBox = $("ref-team-list");
+  teamBox.innerHTML = "";
+  teamBox.classList.toggle("hidden", team.length === 0);
+  if (team.length) {
+    const head = document.createElement("div");
+    head.className = "tiny muted";
+    head.textContent = "Hiring team shown on the job page:";
+    teamBox.append(head);
+    for (const t of team) {
+      const row = document.createElement("div");
+      row.className = "tiny truncate";
+      row.textContent = `${t.name}${t.title ? ` · ${t.title}` : ""}${t.email ? ` · ${t.email}` : ""}`;
+      teamBox.append(row);
+    }
+  }
+  const notesEl = $("ref-enrich-notes");
+  if (enrichErrors.length > 0) {
+    notesEl.classList.remove("hidden");
+    notesEl.textContent = enrichErrors.slice(0, 3).join(" · ");
+  } else {
+    notesEl.classList.add("hidden");
   }
 
   const emailBox = $("ref-email-box");
   if (data.referral_email) {
     emailBox.classList.remove("hidden");
+    $("ref-email-heading").textContent =
+      data.referral_email.status === "draft_preview"
+        ? "Referral draft ready (add email to send)"
+        : "Referral email draft";
     $("ref-email-subj").textContent = `Subject: ${data.referral_email.subject}`;
     $("ref-email-body").textContent = data.referral_email.body;
   } else {
@@ -266,6 +671,43 @@ function renderReferral(data) {
   $("link-job").href = `${config.dashUrl}/jobs/${data.job_id}`;
   $("btn-applied").disabled = Boolean(data.applied_manually);
   $("btn-applied").textContent = data.applied_manually ? "Applied ✓" : "Mark as applied";
+}
+
+async function loadSendStatus() {
+  const box = $("send-status");
+  try {
+    const r = await api("/api/outbound/readiness");
+    box.classList.remove("hidden");
+    box.innerHTML = "";
+    const head = document.createElement("strong");
+    head.textContent = r.can_send ? "Sending is on (after your approval in the Queue)." : "Why nothing is sent yet:";
+    box.append(head);
+    for (const b of (r.blockers || []).slice(0, 4)) {
+      const li = document.createElement("div");
+      li.textContent = `• ${b.text}`;
+      box.append(li);
+    }
+  } catch {
+    box.classList.add("hidden");
+  }
+}
+
+async function findPeopleNow() {
+  if (!activeJobId) return showToast("bad", "Save the job first.");
+  const btn = $("btn-find-people");
+  btn.disabled = true;
+  btn.textContent = "Searching…";
+  try {
+    const r = await api(`/api/jobs/${activeJobId}/find-people`, { method: "POST", json: {} });
+    if (r.company_domain && !$("f-domain").value.trim()) $("f-domain").value = r.company_domain;
+    showToast(r.people.length ? "good" : "info", r.people.length ? `Found ${r.people.length} people at ${r.company_domain}` : (r.notes[0] || "No one found yet."));
+    await fetchReferral(activeJobId);
+  } catch (err) {
+    showToast("bad", err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Find people now";
+  }
 }
 
 function stopPolling() {
@@ -308,6 +750,7 @@ async function saveAndDraft() {
 
   $("btn-save").disabled = true;
   try {
+    const forceDraft = activeVerdict === "SKIP" || activeVerdict === "REVIEW";
     const res = await api("/api/jobs/manual", {
       method: "POST",
       json: {
@@ -320,11 +763,20 @@ async function saveAndDraft() {
         location: $("f-location").value.trim() || null,
         remote_type: $("f-remote").value,
         outreach_mode: outreachMode,
+        force_draft: forceDraft,
         start_pipeline: true,
+        capture_id: activeCapture.id,
+        company_linkedin_url: activeCapture.company_linkedin_url || null,
+        hiring_team: activeCapture.hiring_team || [],
       },
     });
-    showToast("good", res.created ? "Saved! Finding contact & drafting referral email…" : "Job already saved — loading referral status.");
-    if (res.job_id) startPolling(res.job_id);
+    if (res.company_domain && !$("f-domain").value.trim()) $("f-domain").value = res.company_domain;
+    showToast("good", forceDraft ? "Saved! Drafting email from full JD & finding people…" : res.created ? "Saved! Finding contact & drafting referral email…" : "Job already saved — loading referral status.");
+    if (res.job_id) {
+      void loadSendStatus();
+      startPolling(res.job_id);
+      setTimeout(() => $("referral-card").scrollIntoView({ behavior: "smooth", block: "start" }), 120);
+    }
   } catch (err) {
     showToast("bad", err.message);
   } finally {
@@ -338,6 +790,12 @@ async function runAutofill(jobId) {
   if (!tab?.id || !/^https?:/i.test(tab.url || "")) return showToast("bad", "Open the application form tab first.");
   try {
     const payload = await api(`/api/extension/autofill/${jobId}`);
+    try {
+      const { blob, name } = await apiBlob(`/api/extension/resume?job_id=${jobId}`);
+      payload.resume = { name, type: blob.type || "application/pdf", base64: await blobToBase64(blob) };
+    } catch {
+      payload.resume = null; // no resume file yet: the form's file field is highlighted for you instead
+    }
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: (data) => { window.__JOBPILOT_AUTOFILL__ = data; },
@@ -348,7 +806,7 @@ async function runAutofill(jobId) {
       files: ["content/autofill.js"],
     });
     const stats = res?.result || {};
-    showToast("good", `Filled ${stats.filled ?? 0} field(s). Review and click Submit yourself.`);
+    showToast("good", `Filled ${stats.filled ?? 0} field(s)${stats.resumeAttached ? " and attached your resume" : ""}. Review and click Submit yourself.`);
   } catch (err) {
     showToast("bad", `Autofill failed: ${err.message}`);
   }
@@ -443,6 +901,8 @@ function switchTab(name) {
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${name}`));
   if (name === "shortlist") void loadShortlist();
+  if (name === "settings") void loadProfileStatus();
+  if (name === "linkedin") void loadLinkedIn();
 }
 
 function bindEvents() {
@@ -470,6 +930,10 @@ function bindEvents() {
   $("btn-save").addEventListener("click", () => void saveAndDraft());
   $("btn-autofill").addEventListener("click", () => void runAutofill(activeJobId));
   $("btn-applied").addEventListener("click", () => void markApplied(activeJobId));
+  $("btn-find-people").addEventListener("click", () => void findPeopleNow());
+  $("btn-tailor").addEventListener("click", () => void tailorResume());
+  $("btn-li-refresh").addEventListener("click", () => void loadLinkedIn());
+  $("btn-resume-pdf").addEventListener("click", () => void downloadResume());
   $("btn-refresh-jobs").addEventListener("click", () => void loadShortlist());
   $("btn-copy-email").addEventListener("click", async () => {
     if (!latestReferral?.referral_email) return;

@@ -12,7 +12,8 @@ import { useAction } from "./Toast";
 import { Badge, CopyButton } from "./ui";
 import { post } from "@/lib/api";
 import { countWords, fmtDate, humanize, num, pct, STEP_LABEL, timeAgo, TIER_LABEL } from "@/lib/format";
-import type { Approval, ContactNeededPayload, EmailApprovalPayload, FitDecision, FitReviewPayload, QASummary } from "@/lib/types";
+import type { Approval, ContactList, ContactNeededPayload, EmailApprovalPayload, FitDecision, FitReviewPayload, QASummary } from "@/lib/types";
+import { useApi } from "@/lib/useApi";
 
 const FLAG: Record<string, { tone: "warning" | "serious" | "critical"; label: string; help: string }> = {
   qa_exhausted: { tone: "serious", label: "QA not passed", help: "The writer used all retries without passing QA. Read carefully." },
@@ -276,6 +277,17 @@ function ContactNeeded({ approval, onDone }: { approval: Approval; onDone: Done 
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
   const { busy, run } = useAction();
+  // People already found at this company (by "Find people now", the pipeline or the job post), best first.
+  const found = useApi<ContactList>(`/api/contacts?job_id=${p.job.id}&limit=20`);
+  const VERIFY_RANK: Record<string, number> = { verified: 0, accept_all: 1, unverified: 2 };
+  const people = (found.data?.items ?? [])
+    .filter((c) => c.email && !c.do_not_contact && c.verification_status !== "invalid")
+    .sort((a, b) => (VERIFY_RANK[a.verification_status ?? ""] ?? 3) - (VERIFY_RANK[b.verification_status ?? ""] ?? 3));
+  const pick = (c: (typeof people)[number]) => {
+    setEmail(c.email);
+    setName(c.full_name ?? "");
+    setRole(c.role_title ?? "");
+  };
   const submit = async (action: "provide_contact" | "skip" | "applied_manually") => {
     const body = action === "provide_contact" ? { action, email: email.trim(), full_name: name || undefined, role_title: role || undefined } : { action };
     const res = await run(action, () => post(`/api/approvals/${approval.id}/decision`, body));
@@ -292,6 +304,16 @@ function ContactNeeded({ approval, onDone }: { approval: Approval; onDone: Done 
         <JobHeader job={p.job} created={approval.created_at} />
         <div className="row"><Badge tone="warning" icon="user">No contact found</Badge></div>
         <p className="muted small">{p.question}</p>
+        {p.draft && (
+          <div className="card card-pad stack-sm" style={{ boxShadow: "none" }}>
+            <div className="row-between">
+              <strong className="small">Referral email drafted from JD</strong>
+              <CopyButton text={`Subject: ${p.draft.subject}\n\n${p.draft.body}`} label="Draft" />
+            </div>
+            <div className="tiny muted">Subject: {p.draft.subject}</div>
+            <div className="pre small">{p.draft.body}</div>
+          </div>
+        )}
         {p.enrichment_errors.length > 0 && (
           <details className="collapse">
             <summary className="small">Why the search failed ({p.enrichment_errors.length})</summary>
@@ -299,6 +321,29 @@ function ContactNeeded({ approval, onDone }: { approval: Approval; onDone: Done 
               {p.enrichment_errors.map((e, i) => <li key={i}>{e}</li>)}
             </ul>
           </details>
+        )}
+        {people.length > 0 && (
+          <div className="stack-sm">
+            <strong className="small">People found at {p.job.company} ({people.length})</strong>
+            <ul className="small" style={{ margin: 0, paddingLeft: 0, listStyle: "none" }}>
+              {people.map((c) => (
+                <li key={c.id} className="row-between" style={{ padding: "4px 0", borderBottom: "1px solid var(--border)" }}>
+                  <span>
+                    <span className="strong">{c.full_name || c.email}</span>
+                    {c.role_title && <span className="muted"> · {c.role_title}</span>}
+                    <span className="faint"> · {c.email}</span>{" "}
+                    <Badge tone={c.verification_status === "verified" ? "good" : "neutral"}>
+                      {c.verification_status === "verified" ? "verified" : c.verification_status === "accept_all" ? "catch-all domain" : "not verified"}
+                    </Badge>
+                  </span>
+                  <button className="btn btn-sm" disabled={busy !== null} onClick={() => pick(c)} aria-label={`Use ${c.full_name || c.email}`}>
+                    Use
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <span className="tiny faint">“Use” fills the form below. Nothing is sent until you approve the email it drafts.</span>
+          </div>
         )}
         <div className="grid-3">
           <label className="field"><span>Email *</span><input className="input" type="email" placeholder="name@company.com" value={email} onChange={(e) => setEmail(e.target.value)} /></label>

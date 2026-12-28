@@ -2,16 +2,16 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Icon } from "@/components/Icon";
 import { useAction } from "@/components/Toast";
 import { Badge, Banner, Card, CopyButton, Empty, ErrorState, Loading, PageHead, StatusBadge, Tabs, TierBadge } from "@/components/ui";
-import { post } from "@/lib/api";
+import { api, getApiUrl, getToken, post } from "@/lib/api";
 import { fmtDate, humanize, num, pct, STEP_LABEL } from "@/lib/format";
-import type { Autofill, JobDetail, OutreachRow, PipelineView } from "@/lib/types";
+import type { Autofill, FindPeopleResult, JobDetail, JobResume, KeywordMatch, OutreachRow, PipelineView } from "@/lib/types";
 import { useApi } from "@/lib/useApi";
 
-type Tab = "overview" | "pipeline" | "emails" | "decisions" | "autofill";
+type Tab = "overview" | "pipeline" | "emails" | "decisions" | "autofill" | "resume";
 
 const NODE_LABEL: Record<string, string> = {
   hunter: "Load job",
@@ -233,12 +233,233 @@ function AutofillView({ jobId }: { jobId: number }) {
   );
 }
 
+function DomainRow({ job, onSaved }: { job: JobDetail; onSaved: () => void }) {
+  const found = job.fit_rationale?.domain_found ?? null;
+  const [value, setValue] = useState(job.company_domain ?? "");
+  const { busy, run } = useAction();
+  const guessed = found && found.domain === job.company_domain && found.source !== "you" && found.source !== "page";
+  return (
+    <div className="row" style={{ gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+      <span className="small muted">Company website</span>
+      <input className="input" style={{ maxWidth: 220 }} value={value} placeholder="acme.com" onChange={(e) => setValue(e.target.value)} />
+      <button
+        className="btn btn-sm"
+        disabled={busy !== null || !value.trim() || value.trim() === job.company_domain || !job.company_id}
+        onClick={() => void run("domain", () => post(`/api/companies/${job.company_id}/domain`, { domain: value.trim() }), "Website saved").then(onSaved)}
+      >
+        Save
+      </button>
+      {guessed && <Badge tone="warning" title={`found by ${found.source}`}>found automatically ({found.source}): check it</Badge>}
+      {!job.company_domain && <span className="small faint">Without the website no one can be looked up.</span>}
+    </div>
+  );
+}
+
+function PeopleCard({ job, onChange }: { job: JobDetail; onChange: () => void }) {
+  const people = job.people_found ?? [];
+  const errors = job.enrichment_errors ?? [];
+  const team = job.fit_rationale?.hiring_team ?? [];
+  const { busy, run } = useAction();
+  const findNow = () =>
+    void run<FindPeopleResult>("find", () => post(`/api/jobs/${job.id}/find-people`), (r) =>
+      r.people.length ? `Found ${r.people.length} people at ${r.company_domain}` : r.notes[0] || "No one found",
+    ).then(onChange);
+  return (
+    <Card
+      title={`People & emails found (${people.length})`}
+      hint="From the job post, the hiring team on the page, GetProspect, Hunter.io, Apollo.io, or added by you"
+      actions={
+        <button className="btn btn-sm" disabled={busy !== null} onClick={findNow}>
+          {busy === "find" ? <span className="spinner" /> : <Icon name="refresh" />} Find people now
+        </button>
+      }
+    >
+      <DomainRow job={job} onSaved={onChange} />
+      {team.length > 0 && (
+        <div className="small" style={{ marginBottom: 10 }}>
+          <span className="muted">Hiring team shown on the job page: </span>
+          {team.map((t, i) => (
+            <span key={t.profile_url || t.name}>
+              {i > 0 && ", "}
+              {t.profile_url ? <a href={t.profile_url} target="_blank" rel="noreferrer">{t.name}</a> : t.name}
+              {t.title ? <span className="faint"> ({t.title})</span> : null}
+            </span>
+          ))}
+        </div>
+      )}
+      {people.length === 0 ? (
+        <span className="small faint">No contacts found yet.</span>
+      ) : (
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr><th>Person</th><th>Role</th><th>Email</th><th>Status</th><th>Source</th></tr>
+            </thead>
+            <tbody>
+              {people.map((p) => (
+                <tr key={p.email}>
+                  <td className="small strong">
+                    {p.linkedin_url ? (
+                      <a href={p.linkedin_url} target="_blank" rel="noreferrer">{p.full_name || "—"}</a>
+                    ) : (
+                      p.full_name || "—"
+                    )}
+                  </td>
+                  <td className="small muted">{p.role_title || humanize(p.contact_type)}</td>
+                  <td className="small">
+                    <span className="row" style={{ gap: 6 }}>
+                      <span className="mono">{p.email}</span>
+                      <CopyButton text={p.email} label="" />
+                    </span>
+                  </td>
+                  <td>
+                    <Badge tone={p.verification_status === "verified" ? "good" : p.verification_status === "invalid" ? "critical" : "neutral"}>
+                      {humanize(p.verification_status || "unverified")}
+                    </Badge>
+                  </td>
+                  <td className="small muted">{humanize(p.source)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {errors.length > 0 && (
+        <ul className="small muted" style={{ margin: "8px 0 0", paddingLeft: 18 }}>
+          {errors.map((e, i) => <li key={i}>{e}</li>)}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+function Chips({ items, tone }: { items: string[]; tone?: "add" | "miss" }) {
+  const style = tone === "miss" ? { background: "var(--warning-soft)", color: "var(--warning-text)" }
+    : tone === "add" ? { background: "var(--accent-soft)", color: "var(--accent)" } : undefined;
+  return <div className="chips">{items.map((t) => <span key={t} className="chip" style={style}>{t}</span>)}</div>;
+}
+
+function MatchSummary({ m, label }: { m: KeywordMatch; label: string }) {
+  if (m.score == null) {
+    return (
+      <span className="small faint">
+        {(m.jd_chars ?? 0) < 600
+          ? "This job's description is only a short teaser, so there's nothing to match yet. Open the posting and click the JobPilot extension: it saves the full description."
+          : "No skills or tools are named in this job description."}
+      </span>
+    );
+  }
+  return (
+    <div className="stack-sm">
+      <div className="row-between"><strong className="small">{label}</strong><Badge tone={m.score >= 70 ? "good" : m.score >= 45 ? "warning" : "critical"}>{m.score}%</Badge></div>
+      <div className={`meter ${m.score < 45 ? "crit" : m.score < 70 ? "warn" : ""}`}><span style={{ width: `${m.score}%` }} /></div>
+      {m.matched.length > 0 && <><span className="tiny faint">On the resume</span><Chips items={m.matched} /></>}
+      {m.addable.length > 0 && <><span className="tiny faint">In your profile but not on this resume (tailoring can surface them)</span><Chips items={m.addable} tone="add" /></>}
+      {m.missing.length > 0 && <><span className="tiny faint">You don&apos;t list these. Add them to your profile only if they&apos;re true; JobPilot never adds them for you.</span><Chips items={m.missing} tone="miss" /></>}
+    </div>
+  );
+}
+
+function ResumeTab({ jobId }: { jobId: number }) {
+  const { data, error, loading, reload } = useApi<JobResume>(`/api/jobs/${jobId}/resume`);
+  const [html, setHtml] = useState<string | null>(null);
+  const [previewVer, setPreviewVer] = useState(0);
+  const { busy, run } = useAction();
+
+  useEffect(() => {
+    let live = true;
+    api<string>(`/api/jobs/${jobId}/resume.html`).then((h) => { if (live) setHtml(typeof h === "string" ? h : null); }).catch(() => { if (live) setHtml(null); });
+    return () => { live = false; };
+  }, [jobId, previewVer]);
+
+  const tailor = async (useAi: boolean) => {
+    const res = await run(useAi ? "ai" : "rules", () => post<JobResume>(`/api/jobs/${jobId}/resume`, { use_ai: useAi }), "Tailored resume ready: read it before you use it.");
+    if (res) { reload(); setPreviewVer((v) => v + 1); }
+  };
+
+  const download = async () => {
+    await run("pdf", async () => {
+      const headers: Record<string, string> = {};
+      const token = getToken();
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${getApiUrl()}/api/jobs/${jobId}/resume.pdf`, { headers, cache: "no-store" });
+      if (!res.ok) throw new Error(`Download failed (${res.status})`);
+      const name = (res.headers.get("content-disposition")?.match(/filename="?([^";]+)"?/) || [])[1] || "resume.pdf";
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    });
+  };
+
+  if (error) return <ErrorState error={error} onRetry={reload} />;
+  if (loading && !data) return <Loading rows={4} />;
+  if (!data) return null;
+  const t = data.tailored;
+
+  return (
+    <div className="grid-3">
+      <div className="stack">
+        <Card title="Keyword match" hint="Skills and tools this job asks for vs. what your resume shows">
+          <div className="stack">
+            <MatchSummary m={data.base_match} label="Your full profile" />
+            {data.tailored_match && <MatchSummary m={data.tailored_match} label="Tailored resume" />}
+          </div>
+        </Card>
+        <Card title={t ? "Tailored resume" : "Tailor your resume for this job"}
+          hint={t ? `${t.content.tailored_by === "ai" ? "Re-worded by AI, fact-checked" : "Re-ordered without AI"}${t.created_at ? ` · ${fmtDate(t.created_at)}` : ""}` : "Uses only facts from your profile"}>
+          <div className="stack-sm">
+            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+              <button className="btn btn-primary btn-sm" disabled={busy !== null} onClick={() => void tailor(true)}>
+                {busy === "ai" ? <span className="spinner" /> : <Icon name="sparkle" />} {t ? "Re-tailor with AI" : "Tailor with AI"}
+              </button>
+              <button className="btn btn-sm" disabled={busy !== null} onClick={() => void tailor(false)}>
+                {busy === "rules" ? <span className="spinner" /> : <Icon name="layers" />} Re-order only (no AI)
+              </button>
+              <button className="btn btn-sm" disabled={busy !== null} onClick={() => void download()}>
+                {busy === "pdf" ? <span className="spinner" /> : <Icon name="doc" />} Download PDF
+              </button>
+            </div>
+            {t && t.content.changes.length > 0 && (
+              <ul className="small" style={{ margin: 0, paddingLeft: 18 }}>{t.content.changes.map((c, i) => <li key={i}>{c}</li>)}</ul>
+            )}
+            {t && t.content.removed.length > 0 && (
+              <details className="collapse">
+                <summary className="small">Lines the fact check removed ({t.content.removed.length})</summary>
+                <ul className="small muted" style={{ margin: "6px 0 0", paddingLeft: 18 }}>{t.content.removed.map((r, i) => <li key={i}>{r}</li>)}</ul>
+              </details>
+            )}
+            <span className="tiny faint">
+              The extension attaches {t ? "this tailored PDF" : "your base resume PDF"} when it fills this job&apos;s application form.
+              To change a fact, edit your <Link href="/profile">profile</Link> and re-tailor.
+            </span>
+          </div>
+        </Card>
+      </div>
+      <div className="span-2">
+        <Card title={t ? "Preview: tailored resume" : "Preview: your resume from your profile"} pad={false}>
+          {html ? (
+            <iframe title="Resume preview" srcDoc={html} sandbox="" style={{ width: "100%", height: 900, border: 0, background: "#fff", borderRadius: 8 }} />
+          ) : (
+            <div style={{ padding: 16 }}><Loading rows={6} /></div>
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}
+
 export default function JobDetailPage() {
   const { id } = useParams<{ id: string }>();
   const jobId = Number(id);
   const [tab, setTab] = useState<Tab>("overview");
   const { data: job, error, loading, reload } = useApi<JobDetail>(`/api/jobs/${jobId}`, { refreshOn: ["pipeline_", "approval_", "outreach_", "reply"] });
   const { busy, run } = useAction();
+  useEffect(() => {
+    if (window.location.hash === "#resume") setTab("resume");
+  }, []);
 
   if (error) return <><PageHead title="Job" /><ErrorState error={error} onRetry={reload} /></>;
   if (loading && !job) return <Loading rows={6} height={28} />;
@@ -281,6 +502,7 @@ export default function JobDetailPage() {
           { id: "pipeline", label: "Pipeline" },
           { id: "emails", label: "Emails", count: job.outreach.length },
           { id: "decisions", label: "Decisions", count: job.decisions.length },
+          { id: "resume", label: "Resume" },
           { id: "autofill", label: "Apply (autofill)" },
         ]}
         value={tab}
@@ -320,14 +542,32 @@ export default function JobDetailPage() {
               </Card>
             )}
           </div>
+          <div style={{ gridColumn: "1 / -1" }}>
+            <PeopleCard job={job} onChange={reload} />
+          </div>
         </div>
       )}
 
       {tab === "pipeline" && <Pipeline jobId={jobId} hasPipeline={job.has_pipeline} />}
 
+      {tab === "resume" && <ResumeTab jobId={jobId} />}
+
       {tab === "emails" && (
         <div className="stack">
-          {job.outreach.length === 0 ? <div className="card"><Empty icon="mail" title="No emails drafted yet" /></div> : job.outreach.map((o) => <Email key={o.id} o={o} />)}
+          <PeopleCard job={job} onChange={reload} />
+          {job.outreach.length === 0 && job.draft_preview && (
+            <Card
+              title="Referral draft (awaiting recipient email)"
+              hint="Drafted from the JD — add a contact email in the Queue to send or save as a Gmail draft"
+              actions={<CopyButton text={`Subject: ${job.draft_preview.subject}\n\n${job.draft_preview.body}`} label="Draft" />}
+            >
+              <div className="stack-sm">
+                <div className="strong">{job.draft_preview.subject}</div>
+                <div className="prose small">{job.draft_preview.body}</div>
+              </div>
+            </Card>
+          )}
+          {job.outreach.length === 0 && !job.draft_preview ? <div className="card"><Empty icon="mail" title="No emails drafted yet" /></div> : job.outreach.map((o) => <Email key={o.id} o={o} />)}
           {job.approvals.length > 0 && (
             <Card title="Approvals for this job" pad={false}>
               <div className="table-wrap">

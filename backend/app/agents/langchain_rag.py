@@ -332,14 +332,17 @@ def lexical_score(entry: EvidenceEntry, job_stack: Sequence[str], problems: JDPr
     return score, [*tech_hits, *domain_hits, *partial_hits]
 
 
-def choose_projects(scored: list[_Scored], max_projects: int) -> list[_Scored]:
+def choose_projects(scored: list[_Scored], max_projects: int, *, prefer_two: bool = False) -> list[_Scored]:
+    """The best project, plus a second one if it is close enough. `prefer_two` (referral requests, where your
+    projects are the whole pitch) takes the runner-up whenever it matches the job at all."""
     ranked = sorted(scored, key=lambda s: s.score, reverse=True)
     if not ranked:
         return []
     chosen = [ranked[0]]
     if max_projects >= 2 and len(ranked) > 1:
         second = ranked[1]
-        if second.score >= MIN_SECOND_PROJECT_SCORE and second.score >= SECOND_PROJECT_RATIO * ranked[0].score:
+        close = second.score >= MIN_SECOND_PROJECT_SCORE and second.score >= SECOND_PROJECT_RATIO * ranked[0].score
+        if close or (prefer_two and second.score > 0):
             chosen.append(second)
     return chosen
 
@@ -389,7 +392,8 @@ class EvidenceRAG:
             sem = semantic.get(entry.slug, 0.0) if semantic else None
             scored.append(_Scored(entry, lex, sem, tuple(matched)))
 
-        chosen = choose_projects(scored, profile.outreach_preferences.max_projects_per_email)
+        chosen = choose_projects(scored, profile.outreach_preferences.max_projects_per_email,
+                                 prefer_two=job.outreach_mode == "referral")
         return problems, [
             SelectedProject(
                 slug=c.entry.slug,

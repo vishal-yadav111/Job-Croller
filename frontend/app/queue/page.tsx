@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
+import { SendReadiness } from "@/components/SendReadiness";
 import { Icon } from "@/components/Icon";
 import { useToast } from "@/components/Toast";
 import { Badge, Card, Empty, ErrorState, Loading, PageHead, StatusBadge, Tabs } from "@/components/ui";
@@ -95,6 +96,7 @@ export default function QueuePage() {
           </button>
         }
       />
+      <div style={{ marginBottom: 12 }}><SendReadiness /></div>
       <Tabs
         tabs={[
           { id: "pending", label: "Pending", count: pending.length },

@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { BarChart } from "@/components/BarChart";
+import { HuntMonitor } from "@/components/HuntMonitor";
 import { Icon } from "@/components/Icon";
 import { useAction } from "@/components/Toast";
 import { Badge, Banner, Card, Empty, ErrorState, Loading, PageHead, Stat } from "@/components/ui";
@@ -130,6 +131,8 @@ export default function DashboardPage() {
             <Stat label="Reply rate (30 days)" value={pct(data.reply_rate_30d)} foot={`${data.sent_last_30d} emails sent in 30 days`} />
             <Stat label="Scheduled to send" value={data.scheduled_emails} href="/outbound" foot="Queued with random spacing" />
           </div>
+
+          <HuntMonitor />
 
           <div className="grid-3">
             <div className="span-2">

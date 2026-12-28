@@ -97,6 +97,10 @@ def brief_from(job: Job, company: Company) -> JobBrief:
         source_url=job.source_url,
         apply_url=job.apply_url,
         outreach_mode="referral" if rationale.get("outreach_mode") == "referral" else "direct",
+        force_draft=bool(rationale.get("force_draft", False)),
+        raw_title=rationale.get("raw_title"),
+        domain_hints=[str(h) for h in (rationale.get("domain_hints") or []) if h][:5],
+        hiring_team=[t for t in (rationale.get("hiring_team") or []) if isinstance(t, dict)][:5],
     )
 
 
@@ -190,6 +194,44 @@ class SqlPipelineStore:
             job.fit_rationale = {**(job.fit_rationale or {}), "jev_fit": decision}
             if decision.get("passed") is False:
                 job.status = PipelineStatus.REJECTED
+
+    async def record_enrichment(
+        self, job_id: int, found_contacts: list[dict[str, Any]], errors: list[str]
+    ) -> None:
+        async with session_scope() as session:
+            job = await session.get(Job, job_id)
+            if job is None:
+                return
+            job.fit_rationale = {
+                **(job.fit_rationale or {}),
+                "found_contacts": found_contacts,
+                "enrichment_errors": errors,
+            }
+
+    async def set_company_domain(
+        self, company_id: int, job_id: int, domain: str, source: str, confidence: float
+    ) -> str | None:
+        """Save a domain found for a company that had none. If another company row already owns that domain
+        (unique), leave the rows alone: the domain is still used for this job's lookup."""
+        async with session_scope() as session:
+            company = await session.get(Company, company_id)
+            owner = await session.scalar(select(Company.id).where(Company.domain == domain))
+            if company is not None and not company.domain and owner is None:
+                company.domain = domain
+            job = await session.get(Job, job_id)
+            if job is not None:
+                job.fit_rationale = {
+                    **(job.fit_rationale or {}),
+                    "domain_found": {"domain": domain, "source": source, "confidence": confidence},
+                }
+        return domain
+
+    async def record_draft_preview(self, job_id: int, draft: dict[str, Any]) -> None:
+        async with session_scope() as session:
+            job = await session.get(Job, job_id)
+            if job is None:
+                return
+            job.fit_rationale = {**(job.fit_rationale or {}), "draft_preview": draft}
 
     async def find_reusable_contact(self, company_id: int) -> dict[str, Any] | None:
         """A contact we already found for this company (saves enrichment credits)."""

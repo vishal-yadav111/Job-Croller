@@ -136,6 +136,9 @@ def hunt_jobs() -> dict[str, Any]:
     return {k: v for k, v in summary.items() if k != "new_job_ids"}
 
 
+_local_pipelines_started: dict[str, int] = {}
+
+
 async def _start_pending() -> list[int]:
     from app.agents.langchain_rag import load_profile
     from app.agents.orchestrator_graph import deterministic_fit, thread_id_for
@@ -143,13 +146,19 @@ async def _start_pending() -> list[int]:
     from app.services.pipeline_store import brief_from
 
     guard = OutboundGuard()
-    redis = get_redis()
     day_key = f"{REDIS_PREFIX}:pipelines_started:{guard.local_now().date().isoformat()}"
-    started_today = int(await redis.get(day_key) or 0)
+    redis: Any | None = None
+    try:
+        redis = get_redis()
+        started_today = int(await redis.get(day_key) or 0)
+    except Exception:
+        redis = None
+        started_today = _local_pipelines_started.get(day_key, 0)
     budget = min(settings.pipeline_batch_size, settings.max_pipelines_per_day - started_today)
     profile = load_profile()
     chosen: list[int] = []
     rejected = 0
+    rejected_items: list[dict[str, str]] = []
     async with session_scope() as session:
         rows = (
             await session.execute(
@@ -174,13 +183,32 @@ async def _start_pending() -> list[int]:
                 job.deterministic_pass, job.deterministic_reject_reason = False, reason
                 job.status = PipelineStatus.REJECTED
                 rejected += 1
+                if len(rejected_items) < 40:
+                    rejected_items.append({
+                        "title": job.title[:160],
+                        "company": company.name[:120],
+                        "source": job.source.value,
+                        "location": (job.location or "")[:100],
+                        "stage": "deterministic_fit",
+                        "reason": reason or "filtered out",
+                    })
                 continue
             if len(chosen) < budget:
                 job.langgraph_thread_id = thread_id_for(job.id)  # claim it
                 chosen.append(job.id)
     if chosen:
-        await redis.incrby(day_key, len(chosen))
-        await redis.expire(day_key, 60 * 60 * 48)
+        if redis is not None:
+            try:
+                await redis.incrby(day_key, len(chosen))
+                await redis.expire(day_key, 60 * 60 * 48)
+            except Exception:
+                _local_pipelines_started[day_key] = started_today + len(chosen)
+        else:
+            _local_pipelines_started[day_key] = started_today + len(chosen)
+    if rejected_items:
+        from app.services.hunt_status import record_pipeline_rejections
+
+        record_pipeline_rejections(rejected_items)
     log.info("Pipelines: %d started, %d rejected by the free filter, %d/%d used today",
              len(chosen), rejected, started_today + len(chosen), settings.max_pipelines_per_day)
     return chosen
@@ -452,6 +480,19 @@ def sync_job_alerts() -> dict[str, Any]:
     if stats.get("new_jobs"):
         start_pending_pipelines.delay()
     return {k: v for k, v in stats.items() if k != "new_job_ids"}
+
+
+@celery_app.task(name="jobpilot.run_ai_scout")
+def run_ai_scout() -> dict[str, Any]:
+    """Daily: launch the AI scout (Claude Code / Codex / Gemini CLI via the JobPilot connector) in the background."""
+    from app.services.ai_scout import agents_status, launch_background
+
+    if not settings.ai_scout_enabled:
+        return {"skipped": "AI_SCOUT_ENABLED=false"}
+    installed = [a["agent"] for a in agents_status() if a["enabled"] and a["path"]]
+    if not installed:
+        return {"skipped": "no AI CLI installed (claude / codex / gemini)"}
+    return {"pid": launch_background("schedule"), "agents": installed}
 
 
 @celery_app.task(name="jobpilot.sync_evidence_bank")

@@ -91,6 +91,7 @@ class FetchReport(BaseModel):
     too_old: int = 0  # posted more than MAX_JOB_AGE_DAYS ago
     duplicates_in_batch: int = 0
     skipped_sources: list[str] = Field(default_factory=list)  # throttled this run (quota-limited sources)
+    rejected_samples: list[dict[str, str]] = Field(default_factory=list)  # sample of rejected jobs with exact reason
 
 
 # --------------------------------------------------------------------------------------------------
@@ -149,6 +150,29 @@ class EvidenceEntry(BaseModel):
     verified_claims: list[str] = Field(default_factory=list)
 
 
+class WorkEntry(BaseModel):
+    """One job on the resume. `bullets` are things you did, in your own words: the source of truth for resume lines."""
+
+    model_config = ConfigDict(extra="ignore")
+    company: str
+    title: str
+    location: str = ""
+    start: str = ""  # free text as on the resume: "Jan 2024", "2023"
+    end: str = ""  # "" or "Present"
+    bullets: list[str] = Field(default_factory=list)
+    tech_stack: list[str] = Field(default_factory=list)
+
+
+class EducationEntry(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    school: str
+    degree: str = ""
+    field: str = ""
+    start: str = ""
+    end: str = ""
+    score: str = ""  # "8.1 CGPA", "78%"
+
+
 class OutreachPreferences(BaseModel):
     tone: str = ""
     max_projects_per_email: int = Field(default=2, ge=1, le=2)
@@ -166,6 +190,11 @@ class CandidateProfile(BaseModel):
     skills: dict[str, list[str]] = Field(default_factory=dict)
     evidence_bank: list[EvidenceEntry]
     outreach_preferences: OutreachPreferences = Field(default_factory=OutreachPreferences)
+    # Resume sections (filled from an uploaded resume on the Profile page). Optional: outreach works without them.
+    summary: str = ""
+    experience: list[WorkEntry] = Field(default_factory=list)
+    education: list[EducationEntry] = Field(default_factory=list)
+    certifications: list[str] = Field(default_factory=list)
 
     @property
     def all_skills(self) -> list[str]:
@@ -205,6 +234,10 @@ class JobBrief(BaseModel):
     source_url: str
     apply_url: str | None = None
     outreach_mode: Literal["direct", "referral"] = "direct"
+    force_draft: bool = False
+    raw_title: str | None = None  # the headline as the page showed it, before clean_job_title
+    domain_hints: list[str] = Field(default_factory=list)  # e.g. the LinkedIn company URL seen on the page
+    hiring_team: list[dict[str, Any]] = Field(default_factory=list)  # people the job page named: name, title, profile_url
 
 
 class JDProblems(BaseModel):

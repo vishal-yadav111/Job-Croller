@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -366,7 +366,15 @@ async def extension_profile() -> dict[str, Any]:
 
 
 @router.get("/api/extension/resume")
-async def extension_resume() -> FileResponse:
+async def extension_resume(job_id: int | None = None) -> Response:
+    """The resume to attach: the tailored one for this job if you made one, else your base PDF."""
+    if job_id is not None:
+        from app.resume_api import tailored_pdf
+
+        made = await tailored_pdf(job_id)
+        if made is not None:
+            data, name = made
+            return Response(data, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{name}"'})
     path = settings.resume_path
     if not path.is_file():
         raise HTTPException(404, f"no resume at {path.name}; put your PDF at RESUME_PATH (default data/resume.pdf)")

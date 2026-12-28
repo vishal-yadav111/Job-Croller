@@ -61,8 +61,9 @@ Style:
 - Address the recipient by first name if given, otherwise "Hi there".
 - Open with one sentence that responds to a specific technical problem from `jd_problems` or the job
   description (fill `personalization_hook` with that detail). Do not open with who you are.
-- Then map the most relevant project to that problem in one or two concrete sentences: what was built and
-  the verified result.
+- Your projects carry the email: name each project from `projects` explicitly and, for each, say what was
+  built, the stack, and its verified result, then why that maps to this role. Projects come before any
+  mention of years of experience or general skills.
 - Plain, direct English. Short sentences. Write like a peer, not a supplicant.
 - Close with a low-pressure ask (e.g. a 15-minute call, or whether they are the right person), one line.
 """
@@ -72,9 +73,11 @@ _INITIAL = "This is the FIRST email in the sequence."
 _REFERRAL_INITIAL = """\
 This is a REFERRAL REQUEST email. You are asking the recipient (an engineer, hiring manager, or recruiter
 at the company) if they would be open to referring you for the exact role in `job.title` — NOT just sending
-a generic cold application.
-- Open with one crisp line about the role / technical problem that caught your eye.
-- Mention 1-2 matched projects from `projects` with verified results showing why you can contribute quickly.
+a generic cold application. You have already applied (or are applying) through the company's form.
+- Open with one crisp line naming the role and the technical problem that caught your eye.
+- The projects are the core of this email: at least half of the body. Cover EVERY project in `projects`
+  by its name, one or two sentences each: what you built, the stack, the verified result, and the part of
+  this job it maps to.
 - Close with a polite, zero-pressure ask: whether they would be open to referring you for `job.title` or
   pointing you to the right person on the team."""
 
@@ -157,23 +160,31 @@ def build_short_referral_dm(
     project_names: list[str] | None = None,
     contact_first_name: str | None = None,
     matched_stack: list[str] | None = None,
+    project_claims: dict[str, str] | None = None,
 ) -> str:
-    """Short, grounded referral DM (for LinkedIn/Slack/manual messaging when email isn't available)."""
+    """Short, grounded referral DM (for LinkedIn/Slack/manual messaging when email isn't available).
+    Led by your projects: each named with one verified result from your profile."""
     greeting = f"Hi {contact_first_name}," if contact_first_name else "Hi,"
     proj = ""
     if project_names:
-        proj = f" I recently built {' and '.join(project_names[:2])}"
+        claims = project_claims or {}
+        bits = [f"{n} ({claims[n].rstrip('.')})" if claims.get(n) else n for n in project_names[:2]]
+        proj = f" I built {' and '.join(bits)}"
         if matched_stack:
-            proj += f" ({', '.join(matched_stack[:3])})"
+            proj += f", working with {', '.join(matched_stack[:3])}"
         proj += "."
     elif matched_stack:
         proj = f" I work regularly with {', '.join(matched_stack[:3])}."
     link = f" ({apply_url})" if apply_url else ""
     name = profile.identity.first_name or profile.identity.full_name
     signoff = f"\n\nThanks,\n{name}" if name else "\n\nThanks!"
+    background = f"{profile.headline}, {profile.years_experience} yrs"
+    if proj:  # projects first: they are the pitch
+        middle = f"{proj.strip()} That work lines up closely with this role ({background})."
+    else:
+        middle = f"It lines up closely with my background ({background})."
     return (
-        f"{greeting} I saw the {job_title} opening at {company}{link} and it lines up closely with my "
-        f"background ({profile.years_experience} yrs, {profile.headline}).{proj} "
+        f"{greeting} I saw the {job_title} opening at {company}{link}. {middle} "
         f"If you're open to it, I'd really appreciate a referral or a pointer to the right person on the team.{signoff}"
     )
 
